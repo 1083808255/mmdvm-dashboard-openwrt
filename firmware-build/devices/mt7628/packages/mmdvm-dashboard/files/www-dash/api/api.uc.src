@@ -1267,10 +1267,10 @@ function resolveCalls(idlist) {
 		else push(miss, id);
 	}
 	if (!length(miss)) return res;
-	/* 两个库都按 ID 升序，直接二分定位：全新境外 ID 由整库扫描 11 秒降到每个约 10ms。
-	   文件只打开一次，多个 ID 复用同一句柄。 */
+	/* 精简库与每日缓存优先；最后退回镜像自带的 DMRIds.dat（同样按 ID 升序，可二分）。
+	   刚刷机、17MB 全量库还没同步完时，精简库和 cache 都不存在，靠它也能显示呼号。 */
 	let dbs = [];
-	for (let f in [INI_DIR + "DMRIds.lite", ID_CACHE]) {
+	for (let f in [INI_DIR + "DMRIds.lite", ID_CACHE, INI_DIR + "DMRIds.dat"]) {
 		let st = FS.stat(f);
 		if (st == null || !((+st.size) > 0)) continue;
 		let fh = FS.open(f, "r");
@@ -2983,7 +2983,7 @@ const OTA_FAIL_CACHE = "/tmp/dashboard-ota-fail.json";
 const OTA_DEFAULT_SRC = "https://gitee.com/xyinmaster/dashboard-ota/raw/main/dashboard.json";
 /* 备用清单：Gitee 不可达时回退到 GitHub API */
 const OTA_DEFAULT_ALT = "https://api.github.com/repos/1083808255/dashboard-ota/contents/dashboard.json";
-const DASH_ENDPOINTS = ["auth","basic","calibration","configs","fw","lastheard","lhclear","live","livecfg","log","luci","ota","page","ports","services","status","system","tg","wifi","xlxhosts"];
+const DASH_ENDPOINTS = ["auth","basic","calibration","configs","fw","ids","lastheard","lhclear","live","livecfg","log","luci","ota","page","ports","services","status","system","tg","wifi","xlxhosts"];
 
 function otaConf() {
 	let d = FS.readfile(OTA_CONF);
@@ -4448,6 +4448,39 @@ function cmdWifiPost() {
 	fail("未知操作");
 }
 
+/* ---------- 呼号库：版本信息与手动更新（电台信息页） ---------- */
+function idsFileInfo(path) {
+	let st = FS.stat(path);
+	return (st == null) ? { exists: false, size: 0, mtime: 0 }
+		: { exists: true, size: st.size ?? 0, mtime: st.mtime ?? 0 };
+}
+/* 三个同步脚本用 mkdir 锁互斥，锁目录存在即表示正在下载/处理 */
+function idsRunning() {
+	return FS.stat("/tmp/mmdvm-ids-sync.lock.d") != null
+		|| FS.stat("/tmp/mmdvm_bg4esi.lock.d") != null
+		|| FS.stat("/tmp/mmdvm_radiowo.lock.d") != null;
+}
+function cmdIds() {
+	if (method == "POST") {
+		let d = body() ?? {};
+		if (sprintf("%s", d.act ?? "update") != "update") { fail("未知操作"); return; }
+		if (idsRunning()) { out({ ok: true, running: true, message: "呼号库正在更新，请稍候" }); return; }
+		/* 单核设备上并发下载会把 CPU 跑满，这里串行执行：两个中文库先更新
+		   （速度快，马上能看到结果），全球库最后更新（境外线路可能很慢）。 */
+		sh("( /usr/bin/mmdvm-bg4esi-sync; /usr/bin/mmdvm-radiowo-sync; /usr/bin/mmdvm-ids-sync ) >/dev/null 2>&1 &");
+		out({ ok: true, running: true, message: "已开始更新呼号库" });
+		return;
+	}
+	out({
+		ok: true,
+		running: idsRunning(),
+		global: idsFileInfo("/etc/mmdvm/dashboard_ids.cache"),
+		lite: idsFileInfo("/etc/mmdvm/DMRIds.lite"),
+		radiowo: idsFileInfo("/etc/mmdvm/radiowo_user.csv"),
+		bg4esi: idsFileInfo("/etc/mmdvm/bg4esi.csv"),
+	});
+}
+
 /* 部分只读操作历史上用 POST 传输参数（WiFi 扫描/状态），不应被写鉴权拦下。
    这里只放行明确无副作用的 act，其余 POST 一律要求已解锁。 */
 function readOnlyPost() {
@@ -4810,6 +4843,9 @@ if (name == "wifi") {
 		for (let l in split(txt, "\n")) if (length(trim(l))) push(lines, l);
 		out({ next: total, lines: lines });
 	}
+} else if (name == "ids") {
+	/* GET：呼号库文件时间与更新状态；POST：手动触发一次更新（写操作需登录） */
+	cmdIds();
 } else if (name == "page") {
 	/* 用 CGI 输出 HTML 并强制 no-store，彻底避免浏览器缓存旧版本界面 */
 	let html = FS.readfile("/www-dash/app.html");

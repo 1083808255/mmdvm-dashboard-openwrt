@@ -33,7 +33,7 @@ endef
 define Build/Compile
 endef
 
-DASH_ENDPOINTS:=auth basic calibration configs fw lastheard lhclear live livecfg log luci ota page ports services status system tg wifi xlxhosts
+DASH_ENDPOINTS:=auth basic calibration configs fw ids lastheard lhclear live livecfg log luci ota page ports services status system tg wifi xlxhosts
 
 define Package/mmdvm-dashboard/install
 	$(INSTALL_DIR) $(1)/www-dash/api
@@ -46,6 +46,7 @@ define Package/mmdvm-dashboard/install
 	$(INSTALL_DIR) $(1)/usr/bin
 	$(INSTALL_BIN) $(PKG_BUILD_DIR)/usr/bin/mmdvm-ids-sync $(1)/usr/bin/mmdvm-ids-sync
 	$(INSTALL_BIN) $(PKG_BUILD_DIR)/usr/bin/mmdvm-ids-lite $(1)/usr/bin/mmdvm-ids-lite
+	$(INSTALL_BIN) $(PKG_BUILD_DIR)/usr/bin/mmdvm-net-wait $(1)/usr/bin/mmdvm-net-wait
 	$(INSTALL_BIN) $(PKG_BUILD_DIR)/usr/bin/mmdvm-radiowo-sync $(1)/usr/bin/mmdvm-radiowo-sync
 	$(INSTALL_BIN) $(PKG_BUILD_DIR)/usr/bin/mmdvm-bg4esi-sync $(1)/usr/bin/mmdvm-bg4esi-sync
 	$(INSTALL_BIN) $(PKG_BUILD_DIR)/usr/bin/mmdvm-log-clean $(1)/usr/bin/mmdvm-log-clean

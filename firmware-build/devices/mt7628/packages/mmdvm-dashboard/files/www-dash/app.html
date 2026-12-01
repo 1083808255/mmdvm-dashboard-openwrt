@@ -3761,6 +3761,7 @@ async function renderRadio(){
     ['热点板类型', (m.modemType ? esc(m.modemType) + (m.modemFirmware ? ' v' + esc(m.modemFirmware) : '') : '—')],
     ['MMDVM 固件', `<span id="radio-fw-ver">读取中…</span><button class="btn sm" id="radio-fw-btn" type="button" style="margin-left:10px">更新</button><span id="radio-fw-state" style="margin-left:8px;font-size:13px"></span>`],
     ['Dashboard 版本', `<span id="radio-ota-ver">${esc(dashVer())}</span><button class="btn sm" id="radio-ota-btn" type="button" style="margin-left:10px">更新</button><span id="radio-ota-state" style="margin-left:8px;font-size:13px"></span>`],
+    ['呼号库', `<span id="radio-ids-ver">读取中…</span><button class="btn sm" id="radio-ids-btn" type="button" style="margin-left:10px">更新</button><span id="radio-ids-state" style="margin-left:8px;font-size:13px"></span>`],
   ];
   $('#radio-table').innerHTML = rows.map(([k,v,cls])=>`<tr${cls?` class="${cls}"`:''}><td>${k}</td><td class="mono">${v}</td></tr>`).join('');
   const otaBtn = $('#radio-ota-btn');
@@ -3770,6 +3771,7 @@ async function renderRadio(){
   const fwBtn = $('#radio-fw-btn');
   if(fwBtn) fwBtn.addEventListener('click', openFwModal);
   fwInit();
+  radioIdsInit();
 }
 
 /* ---- 电台信息：仪表盘 OTA 状态与更新弹窗 ---- */
@@ -3809,6 +3811,60 @@ async function radioCheckOta(){
     st.textContent = '';
     b.classList.remove('primary');
   }
+}
+/* ---- 电台信息：呼号库版本显示与手动更新 ---- */
+let radioIdsPoll = null;
+function idsStamp(ts){
+  if(!ts) return '';
+  const d = new Date(ts * 1000);
+  if(isNaN(d.getTime())) return '';
+  const p = n => (n < 10 ? '0' : '') + n;
+  return `${p(d.getMonth()+1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}`;
+}
+function radioIdsRender(j){
+  const ver = $('#radio-ids-ver'), st = $('#radio-ids-state'), b = $('#radio-ids-btn');
+  if(!ver) return false;
+  if(!j || j.ok === false){ ver.textContent = '读取失败'; return false; }
+  const g = (j.global && j.global.exists) ? idsStamp(j.global.mtime) : '';
+  /* 中文库 = radiowo（地址）+ BG4ESI（46 开头呼号），显示两者中较新的时间 */
+  const cn = Math.max(
+    (j.radiowo && j.radiowo.exists) ? (j.radiowo.mtime || 0) : 0,
+    (j.bg4esi && j.bg4esi.exists) ? (j.bg4esi.mtime || 0) : 0);
+  ver.innerHTML = '全球 ' + (g ? esc(g) : '<span style="color:var(--amber)">未下载</span>')
+    + ' · 中文 ' + (cn ? esc(idsStamp(cn)) : '<span style="color:var(--amber)">未下载</span>');
+  if(b) b.disabled = !!j.running;
+  if(st){
+    st.textContent = j.running ? '更新中…' : '';
+    st.style.color = j.running ? 'var(--amber)' : 'var(--muted)';
+  }
+  return !!j.running;
+}
+async function radioIdsLoad(){
+  if(radioIdsPoll){ clearTimeout(radioIdsPoll); radioIdsPoll = null; }
+  const running = radioIdsRender(await api('/api/ids'));
+  /* 更新期间每 5 秒刷新；离开电台信息页就停止轮询，下次进入重新读取 */
+  if(running && logOnPage()) radioIdsPoll = setTimeout(radioIdsLoad, 5000);
+}
+function radioIdsInit(){
+  const b = $('#radio-ids-btn');
+  if(b) b.addEventListener('click', async ()=>{
+    b.disabled = true;
+    const st = $('#radio-ids-state');
+    if(st){ st.textContent = '正在启动…'; st.style.color = 'var(--amber)'; }
+    try{
+      const r = await apiRequest('/api/ids', {
+        method:'POST', headers:{'Content-Type':'application/json'},
+        body: JSON.stringify({ act:'update' })
+      }, 20000);
+      const j = await r.json();
+      if(j && j.ok === false) throw new Error(j.error || '更新失败');
+      toast((j && j.message) || '已开始更新呼号库');
+    }catch(e){
+      toast('更新失败：' + ((e && e.message) || e), true);
+    }
+    radioIdsLoad();
+  });
+  radioIdsLoad();
 }
 function otaModalMsg(t, bad, notesHtml){
   const el = $('#ota-m-msg');

@@ -5,9 +5,10 @@ STOP=10
 
 start() {
 	[ -s /etc/mmdvm/dashboard_ids.cache ] && return 0
-	# 与 radiowo / bg4esi 错开：三者同时下载会在单核上把 CPU 跑满（实测 load 3.5），
-	# 刚开机就像卡死。nice 19 保证 MMDVMHost 优先。
-	( sleep 20; nice -n 19 /usr/bin/mmdvm-ids-sync ) >/dev/null 2>&1 &
+	# 首次开机时 WiFi/DHCP 还没就绪，立即下载必然失败且不再重试：
+	# 先等上游网络可用，再等 10 分钟（与 radiowo / bg4esi 错开），失败就
+	# 放弃，交给每日 03:37 的 cron。nice 19 保证 MMDVMHost 优先。
+	( /usr/bin/mmdvm-net-wait && sleep 600 && nice -n 19 /usr/bin/mmdvm-ids-sync ) >/dev/null 2>&1 &
 }
 
 boot() {

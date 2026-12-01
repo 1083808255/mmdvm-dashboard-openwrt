@@ -4,6 +4,7 @@
 #   - 最近日志和最近通联里出现过的 ID
 # 完整库展开约 58MB 堆内存，精简库约 3MB，硬件屏（Nextion/OLED）仍能显示呼号。
 CACHE=/etc/mmdvm/dashboard_ids.cache
+FULL=/etc/mmdvm/DMRIds.dat
 OUT=/etc/mmdvm/DMRIds.lite
 # 先在 /tmp（tmpfs）里生成，最后一次复制到 overlay：
 # jffs2 上边算边写极慢（约 100 字节/秒），整份生成会卡住几分钟到几小时。
@@ -11,7 +12,11 @@ TMP="/tmp/mmdvm_ids_lite.$$"
 IDS=/tmp/mmdvm_ids_seen.$$
 LOCK=/tmp/mmdvm-ids-lite.lock
 
-[ -s "$CACHE" ] || exit 0
+# 全量库优先用每日同步的 cache；刚刷机、同步还没跑完时退回镜像自带的
+# DMRIds.dat（3MB，仅用于生成 46/86 与近期 ID 的精简库），保证呼号不空窗。
+SRC="$CACHE"
+[ -s "$SRC" ] || SRC="$FULL"
+[ -s "$SRC" ] || exit 0
 
 # 原子锁：避免 ids-sync 与 cron 同时刷新精简库
 mkdir "$LOCK.d" 2>/dev/null || exit 0
@@ -30,8 +35,11 @@ sort -u "$IDS" -o "$IDS"
 
 # 同目录临时文件 + mv 原子替换，避免跨文件系统
 : > "$TMP"
-awk -F'\t' 'NR==FNR{ids[$1]=1;next} (($1 ~ /^(46|86)/) || ($1 in ids)) {print}' \
-	"$IDS" "$CACHE" >> "$TMP" 2>/dev/null || :
+# 注意：不能用 NR==FNR 区分两个文件——$IDS 为空时（刚刷机、尚无通联记录）
+# 第二个文件的记录也会满足 NR==FNR，导致整库被当成「已见过的 ID」全部跳过、
+# 一条都生成不出来。用 FILENAME 与第一个文件名比较才可靠。
+awk -F'\t' -v idf="$IDS" 'FILENAME==idf{ids[$1]=1;next} (($1 ~ /^(46|86)/) || ($1 in ids)) {print}' \
+	"$IDS" "$SRC" >> "$TMP" 2>/dev/null || :
 
 n=$(wc -l < "$TMP" 2>/dev/null || echo 0)
 if [ "$n" -gt 1000 ]; then

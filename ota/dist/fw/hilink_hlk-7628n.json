@@ -1,10 +1,10 @@
 {
-    "version":  "V0.675",
-    "versionName":  "V0.675",
+    "version":  "V0.677",
+    "versionName":  "V0.677",
     "board":  "hilink,hlk-7628n",
     "target":  "ramips/mt76x8",
-    "url":  "https://gitee.com/xyinmaster/mmdvm-openwrt-ota/releases/download/fw-V0.675/7628-V0.675-squashfs-sysupgrade.bin",
-    "sha256":  "e2ca145f31d0b8c647780eaf8e1048537272a72d509cbf2066e979ab2b814abd",
+    "url":  "https://gitee.com/xyinmaster/mmdvm-openwrt-ota/releases/download/fw-V0.677/7628-V0.677-squashfs-sysupgrade.bin",
+    "sha256":  "c919af14e96b30372f7487ae3b8fc061623f7d41eb53826d1e64aadb591fc5eb",
     "size":  10421029,
-    "notes":  "固件 V0.675（HLK-7628N / MT7628）\n\n一、本次改动\n- 基础配置保存不再报「请求失败」：保存改为请求内合并写入、结束时一次落盘，实测 2.6~2.7 秒完成（旧版每个键单独落盘需 12~13 秒，超过前端超时）。\n- 点击保存后按钮立即置灰并显示「正在保存…」，顶部同步提示；成功/失败后按钮恢复，避免重复点击。\n- MMDVM.ini / DMRGateway.ini 残缺自愈：配置缺失必需段时自动从 /rom 出厂完整版恢复后再写入，避免恢复出厂后首次保存写出残件导致服务启动崩溃；连续保存不再累积空行。\n- 仪表盘登录提示默认密码 password（恢复出厂后 dashboard-auth.json 不存在时），避免用旧密码登录 401 导致保存失败。\n- 继承 V0.674：DMRGateway.ini 5 个 [DMR Network] 段补 Options= 空键；DMR 网络名称为空时用 DMR-\u003c序号\u003e 兜底；LuCI 登录页不预填用户名。\n\n二、继承 V0.673 的改动\n- WiFi 忘记/重连修复：忘记当前网络后自动切到信号最强的已保存网络；忘记后重新添加网络立即自动连接。\n- 开机 60 秒仍未连上上游 WiFi（4G 不算）时强制打开热点，固定信道 6。\n- 复位键：按住满 10 秒恢复出厂设置，轻点/短按无动作。\n- 整机 OTA 保留呼号库与全部用户配置（dashboard.json、livecfg.json、两台服务的 ini）。\n\n三、刷机说明\n- OTA / breed / sysupgrade：使用 7628-V0.675-squashfs-sysupgrade.bin（0x50000 起）。\n- 编程器直刷：使用 openwrt-ramips-mt76x8-hilink_hlk-7628n-programmer-32MB.bin（整片 32MB，内嵌本机 factory 校准段，只能刷回本机）。\n- 刷写前请备份原机 flash，首次启动约 1-2 分钟，勿断电。\n\nSHA256 见 SHA256SUMS。"
+    "notes":  "V0.677（HLK-7628N 整机固件）\n\n1. 首次开机呼号库下载改为「等互联网真正可用 + 10 分钟」后执行：\n   新增 /usr/bin/mmdvm-net-wait（有默认路由且能 ping 通 223.5.5.5 才算联网，最多等 30 分钟），\n   mmdvm-ids / mmdvm-bg4esi / mmdvm-radiowo 在联网后分别等 600/660/690 秒再 nice -n 19 同步。\n   修复原 20/80/90 秒固定延时在 WiFi/DHCP 未就绪时必然全部失败的问题；失败不重试，交给每日 cron。\n\n2. 电台信息页新增呼号库版本显示与「更新」按钮：\n   新增 /api/ids 接口，GET 返回四份呼号库（dashboard_ids.cache / DMRIds.lite / bg4esi.csv / radiowo_user.csv）\n   的 exists/size/mtime 与 running 状态；POST 后台串行执行 bg4esi → radiowo → ids。\n\n3. 内置仪表盘 V0.679：api.uc 173,133 字节，含 /api/ids 与 DMRIds.dat 兜底（刷机窗口也能显示呼号）。\n\n4. 整机 OTA 继续保留呼号库与全部用户配置（dashboard.json / livecfg.json / dashboard-ota.json / MMDVM.ini / DMRGateway.ini）。"
 }

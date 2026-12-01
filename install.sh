@@ -85,6 +85,11 @@ done
 rm -f "$BIN/mmdvm-idlookup"
 cp "$PKG/usr/bin/mmdvm-ids-sync" "$BIN/mmdvm-ids-sync"
 cp "$PKG/usr/bin/mmdvm-ids-lite" "$BIN/mmdvm-ids-lite"
+# 联网等待脚本只有部分机型提供（MT7628 首次开机延迟下载用），存在才安装
+if [ -f "$PKG/usr/bin/mmdvm-net-wait" ]; then
+	cp "$PKG/usr/bin/mmdvm-net-wait" "$BIN/mmdvm-net-wait"
+	chmod 0755 "$BIN/mmdvm-net-wait"
+fi
 cp "$PKG/usr/bin/mmdvm-radiowo-sync" "$BIN/mmdvm-radiowo-sync"
 cp "$PKG/usr/bin/mmdvm-bg4esi-sync" "$BIN/mmdvm-bg4esi-sync"
 cp "$PKG/usr/bin/mmdvm-log-clean" "$BIN/mmdvm-log-clean"
