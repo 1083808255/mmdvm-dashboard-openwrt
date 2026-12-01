@@ -1,0 +1,8 @@
+{
+  "version": "V0.678",
+  "url": "https://gitee.com/xyinmaster/dashboard-ota/raw/main/dashboard-x86-V0.678.tar.gz",
+  "sha256": "aac8bbc98f00915927cb97b17a1fa47562a8b3d163d3be0e10602ead690ecf01",
+  "size": 158471,
+  "notes": "仪表盘更新 V0.678（x86）",
+  "endpoints": ["auth","basic","calibration","configs","fw","lastheard","lhclear","live","log","luci","ota","page","ports","services","status","system","tg","xlxhosts"]
+}

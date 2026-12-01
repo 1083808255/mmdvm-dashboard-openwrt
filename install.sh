@@ -1,43 +1,49 @@
 #!/bin/sh
 # MMDVM Dashboard for OpenWrt —— 安装脚本
 # 用法：把整个目录传到设备后执行  sh install.sh
+# 机型：MODEL=hlk7628|ax5|r3g|n1|x86（默认 hlk7628），每机型使用自己的独立源码
 set -e
 
 SRC=$(cd "$(dirname "$0")" && pwd)
+MODEL=${MODEL:-hlk7628}
+case "$MODEL" in
+	hlk7628) DEV=mt7628 ;;
+	ax5|r3g|n1|x86) DEV=$MODEL ;;
+	*) echo "错误：未知机型 $MODEL（可选 hlk7628 ax5 r3g n1 x86）" >&2; exit 1 ;;
+esac
 WEB=/www-dash
 API=$WEB/api
 BIN=/usr/bin
 INIT=/etc/init.d
-PKG=$SRC/firmware-build/packages/mmdvm-dashboard/files
-# 前端用到的全部接口，全部指向同一个 api.uc
-ENDPOINTS="auth basic calibration configs fw lastheard lhclear live livecfg log luci ota page ports services status system tg wifi xlxhosts"
+PKGDIR=$SRC/firmware-build/devices/$DEV/packages/mmdvm-dashboard
+PKG=$PKGDIR/files
+# 前端用到的全部接口，全部指向同一个 api.uc；以该机型 Makefile 为唯一来源
+ENDPOINTS=$(sed -n 's/^DASH_ENDPOINTS:=//p' "$PKGDIR/Makefile" | tr -d '\r')
+[ -n "$ENDPOINTS" ] || { echo "错误：$PKGDIR/Makefile 缺少 DASH_ENDPOINTS" >&2; exit 1; }
 
 [ "$(id -u)" = "0" ] || { echo "请以 root 运行"; exit 1; }
 
 # 预检所有必需源文件：缺任何一个都在动手安装前明确报错退出，
 # 避免出现装到一半才因 set -e 静默失败、设备处于半安装状态。
 REQUIRED="
-dashboard/index.html
-dashboard/loader.html
-dashboard/VERSION
-openwrt/api.uc
-openwrt/mmdvm-ids-sync
-openwrt/mmdvm-ids-lite
-openwrt/mmdvm-radiowo-sync
-openwrt/mmdvm-bg4esi-sync
-openwrt/mmdvm-log-clean
-openwrt/mmdvm-radiowo.init
-openwrt/mmdvm-bg4esi.init
-openwrt/mmdvm-ids.init
-openwrt/mmdvm-ch341.init
-firmware-build/packages/mmdvm-dashboard/files/usr/bin/mmdvm-dashboard-bc-guard
-firmware-build/packages/mmdvm-dashboard/files/usr/bin/mmdvm-wifi-select
-firmware-build/packages/mmdvm-dashboard/files/etc/init.d/mmdvm-wifi-guard
-firmware-build/packages/mmdvm-dashboard/files/etc/hotplug.d/net/40-mmdvm-4g
+$PKG/www-dash/app.html
+$PKG/www-dash/index.html
+$PKG/www-dash/VERSION
+$PKG/www-dash/api/api.uc
+$PKG/usr/bin/mmdvm-ids-sync
+$PKG/usr/bin/mmdvm-ids-lite
+$PKG/usr/bin/mmdvm-radiowo-sync
+$PKG/usr/bin/mmdvm-bg4esi-sync
+$PKG/usr/bin/mmdvm-log-clean
+$PKG/usr/bin/mmdvm-dashboard-bc-guard
+$PKG/etc/init.d/mmdvm-radiowo
+$PKG/etc/init.d/mmdvm-bg4esi
+$PKG/etc/init.d/mmdvm-ids
+$PKG/etc/init.d/mmdvm-ch341
 "
 missing=""
 for f in $REQUIRED; do
-	[ -f "$SRC/$f" ] || missing="$missing $f"
+	[ -f "$f" ] || missing="$missing $f"
 done
 if [ -n "$missing" ]; then
 	echo "错误：缺少依赖源文件：$missing" >&2
@@ -57,12 +63,12 @@ command -v curl >/dev/null 2>&1 || {
 [ -d /etc/mmdvm ] || echo "提示：未发现 /etc/mmdvm，请确认已安装 MMDVMHost"
 
 mkdir -p "$API" "$WEB"
-cp "$SRC/dashboard/index.html" "$WEB/app.html"
-cp "$SRC/dashboard/loader.html" "$WEB/index.html"
-cp "$SRC/dashboard/VERSION" "$WEB/VERSION"
+cp "$PKG/www-dash/app.html" "$WEB/app.html"
+cp "$PKG/www-dash/index.html" "$WEB/index.html"
+cp "$PKG/www-dash/VERSION" "$WEB/VERSION"
 chmod 0644 "$WEB/app.html" "$WEB/index.html" "$WEB/VERSION"
 
-cp "$SRC/openwrt/api.uc" "$API/api.uc"
+cp "$PKG/www-dash/api/api.uc" "$API/api.uc"
 chmod 0755 "$API/api.uc"
 # 预编译为 ucode 字节码：单核设备（如 MT7628）上每次请求可省约 0.5 秒。
 # 保留源码为 api.uc.src，ucode 升级后可重新编译；编译失败则继续用源码。
@@ -77,31 +83,37 @@ done
 
 # 呼号库 / DMR ID 查询等辅助脚本
 rm -f "$BIN/mmdvm-idlookup"
-cp "$SRC/openwrt/mmdvm-ids-sync" "$BIN/mmdvm-ids-sync"
-cp "$SRC/openwrt/mmdvm-ids-lite" "$BIN/mmdvm-ids-lite"
-cp "$SRC/openwrt/mmdvm-radiowo-sync" "$BIN/mmdvm-radiowo-sync"
-cp "$SRC/openwrt/mmdvm-bg4esi-sync" "$BIN/mmdvm-bg4esi-sync"
-cp "$SRC/openwrt/mmdvm-log-clean" "$BIN/mmdvm-log-clean"
+cp "$PKG/usr/bin/mmdvm-ids-sync" "$BIN/mmdvm-ids-sync"
+cp "$PKG/usr/bin/mmdvm-ids-lite" "$BIN/mmdvm-ids-lite"
+cp "$PKG/usr/bin/mmdvm-radiowo-sync" "$BIN/mmdvm-radiowo-sync"
+cp "$PKG/usr/bin/mmdvm-bg4esi-sync" "$BIN/mmdvm-bg4esi-sync"
+cp "$PKG/usr/bin/mmdvm-log-clean" "$BIN/mmdvm-log-clean"
 cp "$PKG/usr/bin/mmdvm-dashboard-bc-guard" "$BIN/mmdvm-dashboard-bc-guard"
 chmod 0755 "$BIN/mmdvm-ids-sync" "$BIN/mmdvm-ids-lite" "$BIN/mmdvm-radiowo-sync" "$BIN/mmdvm-bg4esi-sync" "$BIN/mmdvm-log-clean" "$BIN/mmdvm-dashboard-bc-guard"
-cp "$SRC/openwrt/mmdvm-radiowo.init" "$INIT/mmdvm-radiowo"
-cp "$SRC/openwrt/mmdvm-bg4esi.init" "$INIT/mmdvm-bg4esi"
-cp "$SRC/openwrt/mmdvm-ids.init" "$INIT/mmdvm-ids"
-cp "$SRC/openwrt/mmdvm-ch341.init" "$INIT/mmdvm-ch341"
+cp "$PKG/etc/init.d/mmdvm-radiowo" "$INIT/mmdvm-radiowo"
+cp "$PKG/etc/init.d/mmdvm-bg4esi" "$INIT/mmdvm-bg4esi"
+cp "$PKG/etc/init.d/mmdvm-ids" "$INIT/mmdvm-ids"
+cp "$PKG/etc/init.d/mmdvm-ch341" "$INIT/mmdvm-ch341"
 chmod 0755 "$INIT/mmdvm-radiowo" "$INIT/mmdvm-bg4esi" "$INIT/mmdvm-ids" "$INIT/mmdvm-ch341"
 "$INIT/mmdvm-ids" enable >/dev/null 2>&1
 "$INIT/mmdvm-ids" start >/dev/null 2>&1 || true
 "$INIT/mmdvm-ch341" enable >/dev/null 2>&1
 
-# 7628 / 公共组件：WiFi 守护与 STA 择优、4G 网卡热插拔绑定
-cp "$PKG/usr/bin/mmdvm-wifi-select" "$BIN/mmdvm-wifi-select"
-chmod 0755 "$BIN/mmdvm-wifi-select"
-cp "$PKG/etc/init.d/mmdvm-wifi-guard" "$INIT/mmdvm-wifi-guard"
-chmod 0755 "$INIT/mmdvm-wifi-guard"
-"$INIT/mmdvm-wifi-guard" enable >/dev/null 2>&1 || true
-mkdir -p /etc/hotplug.d/net
-cp "$PKG/etc/hotplug.d/net/40-mmdvm-4g" /etc/hotplug.d/net/40-mmdvm-4g
-chmod 0755 /etc/hotplug.d/net/40-mmdvm-4g
+# 无线组件：仅带 WiFi 的机型（hlk7628 / ax5）源码包内才有，缺失即跳过
+if [ -f "$PKG/usr/bin/mmdvm-wifi-select" ]; then
+	cp "$PKG/usr/bin/mmdvm-wifi-select" "$BIN/mmdvm-wifi-select"
+	chmod 0755 "$BIN/mmdvm-wifi-select"
+fi
+if [ -f "$PKG/etc/init.d/mmdvm-wifi-guard" ]; then
+	cp "$PKG/etc/init.d/mmdvm-wifi-guard" "$INIT/mmdvm-wifi-guard"
+	chmod 0755 "$INIT/mmdvm-wifi-guard"
+	"$INIT/mmdvm-wifi-guard" enable >/dev/null 2>&1 || true
+fi
+if [ -f "$PKG/etc/hotplug.d/net/40-mmdvm-4g" ]; then
+	mkdir -p /etc/hotplug.d/net
+	cp "$PKG/etc/hotplug.d/net/40-mmdvm-4g" /etc/hotplug.d/net/40-mmdvm-4g
+	chmod 0755 /etc/hotplug.d/net/40-mmdvm-4g
+fi
 
 # sysupgrade 整机升级时保留用户配置；保留文件中已有的其它条目
 SYSUPGRADE=/etc/sysupgrade.conf
@@ -171,7 +183,7 @@ done
 # MMDVMHost / DMRGateway 启动脚本：呼号与 DMR ID 都还是默认值时开机跳过，
 # 配置好参数后无需再手动 enable，重启即自动运行
 for f in mmdvmhost dmrgateway; do
-	src="$SRC/firmware-build/devices/x86/packages/$f/files/$f.init"
+	src="$SRC/firmware-build/devices/$DEV/packages/$f/files/$f.init"
 	[ -f "$src" ] || continue
 	cp "$src" "$INIT/$f"
 	chmod 0755 "$INIT/$f"

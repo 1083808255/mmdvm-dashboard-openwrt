@@ -28,6 +28,27 @@ die() {
 	exit 1
 }
 
+# ---- 改动记录门禁：每次构建前必须通过 ----
+# 台账：本目录 改动记录.md。存在「实现状态=未实现」→ 拒绝构建；
+# 存在「固件构建版本=未构建」→ 打印本次将纳入的改动后继续。
+LEDGER="$SCRIPT_DIR/改动记录.md"
+if [ ! -f "$LEDGER" ]; then
+	echo "警告: 未找到改动记录台账 $LEDGER，本次改动将无法追溯" >&2
+else
+	PENDING=$(awk -F'|' '/^\|/{for(i=1;i<=NF;i++) gsub(/^[ \t]+|[ \t]+$/,"",$i); if($2 ~ /^[0-9]+$/ && $6=="未实现") print $2" "$4}' "$LEDGER")
+	if [ -n "$PENDING" ]; then
+		echo "ERROR: 改动记录存在「实现状态=未实现」的条目，拒绝构建：" >&2
+		printf '%s\n' "$PENDING" | sed 's/^/  - /' >&2
+		die "请先实现并在改动记录.md 中更新状态"
+	fi
+	UNBUILT=$(awk -F'|' '/^\|/{for(i=1;i<=NF;i++) gsub(/^[ \t]+|[ \t]+$/,"",$i); if($2 ~ /^[0-9]+$/ && $8=="未构建") print $2" "$4"（验证:"$7"）"}' "$LEDGER")
+	if [ -n "$UNBUILT" ]; then
+		echo "==> 本次构建纳入以下历史未构建改动："
+		printf '%s\n' "$UNBUILT" | sed 's/^/  * /'
+		echo "==> 构建完成后请把上述条目的「固件构建版本」改为本次版本号"
+	fi
+fi
+
 [ -d "$BASE_SRC" ] || die "基础源码树不存在：$BASE_SRC"
 [ -d "$SCRIPT_DIR/packages" ] || die "缺少 packages 目录：$SCRIPT_DIR/packages"
 
@@ -47,23 +68,22 @@ echo "==> 更新 feeds"
 ./scripts/feeds update -a >/dev/null 2>&1 || die "feeds 更新失败"
 ./scripts/feeds install -a >/dev/null 2>&1 || die "feeds 安装失败"
 
+# LuCI 登录页不预填用户名：用户要求登录框必须手动输入账号
+echo "==> LuCI 登录页清空预填用户名"
+LUCI_DISP="$WORKDIR/feeds/luci/modules/luci-base/ucode/dispatcher.uc"
+if [ -f "$LUCI_DISP" ]; then
+	sed -i "s/duser: 'root'/duser: ''/" "$LUCI_DISP"
+	grep -q "duser: ''" "$LUCI_DISP" || die "LuCI 登录名预填补丁未生效"
+fi
+
 echo "==> 同步固件包"
 for p in mmdvmhost dmrgateway dmrstream mmdvm-board-7628 air780e-monitor; do
 	rm -rf "$WORKDIR/package/$p"
 	cp -a "$SCRIPT_DIR/packages/$p" "$WORKDIR/package/$p"
 done
-# 仪表盘单一源码 + 构建期机型注入（make-dashboard-model.sh 写入 DASH_MODEL 常量）
-FW_ROOT=$(cd "$SCRIPT_DIR/../.." && pwd)
-if [ ! -d "$FW_ROOT/packages/mmdvm-dashboard" ]; then
-	FW_ROOT=$(cd "$SCRIPT_DIR/.." && pwd)
-fi
+# 仪表盘：本机型独立源码（互不相干，无构建期注入）
 rm -rf "$WORKDIR/package/mmdvm-dashboard"
-cp -a "$FW_ROOT/packages/mmdvm-dashboard" "$WORKDIR/package/mmdvm-dashboard"
-if [ -d "$SCRIPT_DIR/dashboard-override" ]; then
-	cp -a "$SCRIPT_DIR/dashboard-override/." "$WORKDIR/package/mmdvm-dashboard/"
-fi
-# 机型专用仪表盘：注入 DASH_MODEL 编译期常量
-sh "$FW_ROOT/tools/make-dashboard-model.sh" "$WORKDIR/package/mmdvm-dashboard" hlk7628
+cp -a "$SCRIPT_DIR/packages/mmdvm-dashboard" "$WORKDIR/package/mmdvm-dashboard"
 
 echo "==> 生成整机固件版本号"
 # 固件版本与仪表盘版本保持一致（如 V0.607）
@@ -74,6 +94,8 @@ printf '%s\n' "$FWV" > "$WORKDIR/files/etc/mmdvm/fw.version"
 
 # 整机 OTA（sysupgrade）保留用户配置：仪表盘设置（含 BM API Key）、
 # 实时语音与 OTA 源配置、两台服务的 ini；可重建的缓存与固件资源不保留
+# 呼号库必须保留：重新下载 17MB + iconv + awk 在 7628 单核上要十几分钟，
+# 期间 CPU 跑满，升级后第一次开机就像卡死（实测 load 3.5、awk 占 75%）。
 mkdir -p "$WORKDIR/files/etc"
 cat > "$WORKDIR/files/etc/sysupgrade.conf" <<'SYSKEEP'
 ## 整机 OTA 升级时保留的用户配置
@@ -82,11 +104,25 @@ cat > "$WORKDIR/files/etc/sysupgrade.conf" <<'SYSKEEP'
 /etc/mmdvm/dashboard-ota.json
 /etc/mmdvm/MMDVM.ini
 /etc/mmdvm/DMRGateway.ini
+## 呼号库（约 6MB）：重建代价极高，保留
+/etc/mmdvm/dashboard_ids.cache
+/etc/mmdvm/DMRIds.lite
+/etc/mmdvm/bg4esi.csv
+/etc/mmdvm/radiowo_user.csv
 SYSKEEP
 
 echo "==> 应用 DTS"
 cp "$SCRIPT_DIR/targets/mt7628an_hilink_hlk-7628n.dts" \
 	"$WORKDIR/target/linux/ramips/dts/mt7628an_hilink_hlk-7628n.dts"
+
+# 复位键长按 10 秒恢复出厂。
+# 不能放进 ipk：/etc/rc.button/reset 由 base-files 提供，opkg 会报文件冲突。
+# 放到源码树 files/ 覆盖层，镜像组装时直接覆盖 base-files 的同名文件。
+echo "==> 覆盖复位键处理脚本（长按 10 秒恢复出厂）"
+mkdir -p "$WORKDIR/files/etc/rc.button"
+cp "$SCRIPT_DIR/packages/mmdvm-board-7628/files/etc/rc.button/reset" \
+	"$WORKDIR/files/etc/rc.button/reset"
+chmod +x "$WORKDIR/files/etc/rc.button/reset"
 
 echo "==> 应用 02_network（单网口全部作为 LAN）"
 NET="$WORKDIR/target/linux/ramips/mt76x8/base-files/etc/board.d/02_network"

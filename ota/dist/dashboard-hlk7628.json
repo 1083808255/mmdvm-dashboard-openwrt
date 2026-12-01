@@ -1,0 +1,8 @@
+{
+  "version": "V0.678",
+  "url": "https://gitee.com/xyinmaster/dashboard-ota/raw/main/dashboard-hlk7628-V0.678.tar.gz",
+  "sha256": "05d342258638939a60bedd60ed5519ec767e7705ac29839c9d2d15636e7062e7",
+  "size": 175614,
+  "notes": "仪表盘更新 V0.678（hlk7628）",
+  "endpoints": ["auth","basic","calibration","configs","fw","lastheard","lhclear","live","livecfg","log","luci","ota","page","ports","services","status","system","tg","wifi","xlxhosts"]
+}

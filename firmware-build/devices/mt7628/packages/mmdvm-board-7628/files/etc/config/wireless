@@ -2,7 +2,9 @@ config wifi-device 'radio0'
 	option type 'mac80211'
 	option path 'platform/10300000.wmac'
 	option band '2g'
-	option channel 'auto'
+# 固定信道：单射频 AP+STA 同 phy，auto 会让 ACS 与 STA 扫描抢射频，
+# 热点报 AP-ENABLED 却发不出信标。STA 连上后 phy 跟随 STA 信道。
+	option channel '6'
 	option htmode 'HT20'
 	option country 'CN'
 	option disabled '0'

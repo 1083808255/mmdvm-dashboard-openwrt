@@ -22,7 +22,7 @@
 |---|---|
 | [固件多机型同步方案.md](固件多机型同步方案.md) | **发版前必读**：R3G / AX5 / 7628 / x86 / N1 的设备矩阵、包清单、发布检查清单、平台坑（MIPS16 等） |
 | [固件编译方案.md](固件编译方案.md) | 总览：环境、固件组成、CH341A、各机型入口 |
-| ├ [x86/64](firmware-build/devices/x86/编译方案.md) | x86/64 编译流程与产物校验（已发布 V0.660 修复版镜像 + 源码仪表盘 V0.666，经独立 OTA 升级） |
+| ├ [x86/64](firmware-build/devices/x86/编译方案.md) | x86/64 编译流程与产物校验（已发布 V0.660 修复版镜像，内置 V0.665 仪表盘；源码仪表盘已到 V0.672，未发布） |
 | ├ [R3G](firmware-build/devices/r3g/编译方案.md) | 小米路由器 3G 编译与发布 |
 | ├ [AX5](firmware-build/devices/ax5/编译方案.md) | 红米 AX5 编译与发布 |
 | ├ [7628](firmware-build/devices/mt7628/编译方案.md) | HLK-7628N 编译与发布 |
@@ -35,19 +35,32 @@
 
 ```
 .
-├── dashboard/
-│   ├── index.html        # 仪表盘主界面（部署为 /www-dash/app.html）
-│   └── loader.html       # 入口跳板，强制绕过浏览器缓存（部署为 /www-dash/index.html）
-├── openwrt/
-│   ├── api.uc            # 后端 CGI（部署为 /www-dash/api/api.uc）
-│   ├── uhttpd.config     # uhttpd 站点配置样例
-│   ├── mmdvm-ids-sync    # 每天同步 ID→呼号库（RadioID 完整用户库，运行时只查本地文件）
-│   ├── mmdvm-radiowo-sync# 同步 radiowo 呼号库（含中国用户省市区地址）
-│   ├── mmdvm-radiowo.init# 开机自动同步 radiowo 库
-│   ├── mmdvm-bg4esi-sync # 同步 BG4ESI 中文通讯录（46 开头 ID）
-│   └── mmdvm-bg4esi.init # 开机自动同步中文通讯录
-└── install.sh            # 一键安装脚本
+├── firmware-build/
+│   ├── devices/<机型>/          # 5 个机型各自一套独立源码，互不共享
+│   │   ├── packages/            # 本机型实际使用的包副本（只含本机型构建脚本会同步的包）
+│   │   ├── targets/             # 本机型的 DTS / 平台补丁
+│   │   ├── VERSION              # 本机型独立版本号
+│   │   ├── build-firmware-*.sh  # 本机型构建脚本
+│   │   └── 编译方案.md
+│   └── artifacts/               # 本地产物
+├── ota/pack.sh                  # 按机型打包仪表盘 OTA（各机型各用自身 VERSION）
+├── install.sh                   # 单机型安装到设备：MODEL=<机型> sh install.sh
+└── *.md                         # 各方案文档
 ```
+
+仪表盘源码的唯一事实源在机型目录内：
+
+```
+firmware-build/devices/<机型>/packages/mmdvm-dashboard/files/www-dash/
+├── app.html        # 主界面（部署为 /www-dash/app.html）
+├── index.html      # 入口跳板（部署为 /www-dash/index.html）
+├── VERSION         # 本机型仪表盘版本
+└── api/
+    ├── api.uc      # 后端 CGI（部署为 /www-dash/api/api.uc）
+    └── api.uc.src  # 与 api.uc 逐字节一致，供守护任务重编字节码
+```
+
+机型映射：`hlk7628 → mt7628`，其余 `ax5 / r3g / n1 / x86` 同名。改一个机型只动它自己的目录，不影响其它机型。
 
 ## 依赖
 
@@ -59,11 +72,12 @@
 
 ## 安装
 
-把整个目录传到设备（例如 `/tmp/mmdvm-dashboard`），然后：
+把整个仓库目录传到设备（例如 `/tmp/mmdvm`），按机型执行（脚本只取该机型自己的源码）：
 
 ```sh
-cd /tmp/mmdvm-dashboard
-sh install.sh
+cd /tmp/mmdvm
+MODEL=hlk7628 sh install.sh     # 7628
+MODEL=ax5     sh install.sh     # 其他机型改 MODEL 即可
 ```
 
 安装脚本会：
@@ -75,11 +89,11 @@ sh install.sh
 
 完成后打开 `http://<设备IP>/` 即可。
 
-> 如果 80 端口已被 LuCI 占用，请先把 LuCI 改到别的端口（本项目的 `openwrt/uhttpd.config` 里 LuCI 用的是 8080），或修改 `install.sh` 中的监听端口。
+> 如果 80 端口已被 LuCI 占用，请先把 LuCI 改到别的端口，或修改 `install.sh` 中的监听端口。
 
 ## 说明
 
-- 前端入口统一走 `/api/page`（CGI 输出 HTML 并强制 `Cache-Control: no-store`），配合 `loader.html` 的版本参数，升级后不会读到旧页面。
+- 前端入口统一走 `/api/page`（CGI 输出 HTML 并强制 `Cache-Control: no-store`），配合 `index.html` 的版本参数，升级后不会读到旧页面。
 - 状态接口 `/api/status` 带 2 秒短缓存；直连模式的服务器连接状态按日志增量解析，ping 值 10 秒一次，且只对已连接的服务器测试。
 - 配置读写直接作用于 `/etc/mmdvm/MMDVM.ini`、`/etc/mmdvm/DMRGateway.ini`，修改前请自行备份。
 - 呼号库：`/etc/mmdvm/DMRIds.dat`（本地）、`/etc/mmdvm/radiowo_user.csv`、`/etc/mmdvm/bg4esi.csv`、`/etc/mmdvm/dashboard_ids.cache`（每日同步的 ID→呼号库，运行时不再联网查询）。

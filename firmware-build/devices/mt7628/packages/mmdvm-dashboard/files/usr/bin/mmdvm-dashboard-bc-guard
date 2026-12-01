@@ -1,0 +1,42 @@
+#!/bin/sh
+# 仪表盘 API 字节码守护：
+# - api.uc 被换回源码（手动覆盖 / 旧安装包）时自动重编；
+# - ucode 升级后旧字节码不兼容时自动重编（从已安装的 api.uc.src 恢复源码）；
+# - 编译失败则保留原文件并写日志告警，不影响功能。
+P=/www-dash/api/api.uc
+SRC=/www-dash/api/api.uc.src
+BC="$P.bc"
+UC=/usr/bin/ucode
+[ -f "$P" ] || exit 0
+[ -x "$UC" ] || exit 0
+
+# ucode -c 生成的字节码 = "#!/usr/bin/env ucode\n" + ESC u c b 魔数；
+# 源码的 shebang 是 "#!/usr/bin/ucode\n"。这里按整行 shebang 判断最可靠：
+# 过去的魔数探测在 BusyBox 上失效，导致每 5 分钟把字节码覆盖成 api.uc.src
+# 并重新编译一次（白写 flash、单核周期性负载），必须避免。
+is_bc=0
+IFS= read -r shebang < "$P" 2>/dev/null
+[ "$shebang" = "#!/usr/bin/env ucode" ] && is_bc=1
+if [ "$is_bc" -eq 1 ]; then
+	# 已是字节码：解释器没升级就结束
+	[ "$P" -nt "$UC" ] && exit 0
+	# ucode 已更新：下面从安装时保留的 api.uc.src 重新编译
+else
+	# 源码状态：先把当前源码保存到 api.uc.src，再编译
+	cp -f "$P" "$SRC" 2>/dev/null || exit 0
+fi
+
+[ -f "$SRC" ] || {
+	logger -p daemon.warn -t mmdvm-dashboard-bc-guard "源码 api.uc.src 缺失，跳过字节码重编" 2>/dev/null || :
+	exit 0
+}
+
+if ucode -c -s -o "$BC" "$SRC" 2>/dev/null; then
+	chmod 0755 "$BC"
+	mv -f "$BC" "$P"
+else
+	rm -f "$BC"
+	logger -p daemon.warn -t mmdvm-dashboard-bc-guard "字节码编译失败，保留原 api.uc" 2>/dev/null || :
+	exit 0
+fi
+exit 0

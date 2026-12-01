@@ -57,9 +57,13 @@
 &state_default {
 	/* 上游这里把 i2c 引脚设为 gpio，这里改为释放 i2s 组。
 	   MT7628 的 i2s 组包含 GPIO0/1/2/3 四个引脚，一次设置即四个脚全部
-	   作为普通 GPIO；i2c 引脚则交给 i2c 控制器（OLED 使用） */
+	   作为普通 GPIO；i2c 引脚则交给 i2c 控制器（OLED 使用）。
+
+	   wdt 组是模块第 8 脚 WDT_RST_N（GPIO38），不释放会一直停留在
+	   看门狗输出功能，gpio-keys 收不到电平变化，复位键就是死的。
+	   释放成 gpio 后由上面的 keys 节点接管，作为长按恢复出厂按键。 */
 	gpio {
-		groups = "i2s";
+		groups = "i2s", "wdt";
 		function = "gpio";
 	};
 };

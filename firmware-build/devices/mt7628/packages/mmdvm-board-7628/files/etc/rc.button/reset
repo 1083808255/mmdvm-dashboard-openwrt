@@ -1,0 +1,30 @@
+#!/bin/sh
+# 复位键（模块第 8 脚 WDT_RST_N / GPIO38）
+# 唯一功能：按住满 10 秒恢复出厂设置并重启。
+# 轻点、短按都不做任何动作，也不会进 failsafe。
+. /lib/functions.sh
+
+OVERLAY="$(grep ' /overlay ' /proc/mounts)"
+
+factory_reset() {
+	echo "FACTORY RESET" > /dev/console
+	logger -t reset-button "按住 10 秒，恢复出厂设置"
+	jffs2reset -y && reboot &
+}
+
+case "$ACTION" in
+pressed)
+	# 没有 overlay 分区（只读系统）时不做恢复出厂
+	[ -z "$OVERLAY" ] && return 0
+	# 返回 10：procd 在按住满 10 秒时回调 timeout，无需松手
+	return 10
+	;;
+timeout)
+	[ -n "$OVERLAY" ] && factory_reset
+	;;
+released)
+	# 兜底：刚好在 10 秒边界松手、timeout 未触发时补上
+	[ "${SEEN:-0}" -ge 10 ] && [ -n "$OVERLAY" ] && factory_reset
+	;;
+esac
+return 0
