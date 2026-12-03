@@ -1437,13 +1437,13 @@ th{font-size:12px}
     radial-gradient(120% 150% at 0% 0%, rgba(var(--glow),.09), transparent 55%),
     radial-gradient(120% 150% at 100% 0%, rgba(var(--cyan-rgb),.05), transparent 60%),
     var(--card);
-  box-shadow:var(--shadow-sm), inset 0 1px 0 var(--hairline);
+  box-shadow:var(--shadow-sm), inset 0 1px 0 var(--hairline), 0 0 0 1px rgba(56,189,248,.26), 0 0 18px rgba(56,189,248,.22);
 }
 .ptt-card{
   background:
     radial-gradient(120% 150% at 100% 0%, rgba(var(--cyan-rgb),.07), transparent 60%),
     var(--card);
-  box-shadow:var(--shadow-sm), inset 0 1px 0 var(--hairline);
+  box-shadow:var(--shadow-sm), inset 0 1px 0 var(--hairline), 0 0 0 1px rgba(34,197,94,.28), 0 0 18px rgba(34,197,94,.22);
 }
 /* 顶部一条渐变高光，让卡片有“电平/信号”质感 */
 .audio-card::before,.ptt-card::before{
@@ -1481,14 +1481,14 @@ th{font-size:12px}
 /* 绿色光从卡片底部往上“涨”，高度=拾音大小，一眼能看出音量 */
 .ptt-card::after{content:"";position:absolute;left:0;right:0;bottom:0;height:calc(8% + var(--lvl) * 92%);
   border-radius:inherit;pointer-events:none;opacity:0;
-  background:linear-gradient(0deg, rgba(34,197,94,.34), rgba(34,197,94,.14) 55%, rgba(34,197,94,0));
+  background:linear-gradient(0deg, rgba(34,197,94,.68), rgba(34,197,94,.34) 35%, rgba(34,197,94,0));
   transition:height .1s linear,opacity .12s linear}
-.ptt-card.live{border-color:rgba(74,222,128,.55)}
+/* 收发进行中：卡片一圈光晕固定，不随音量变化（音量只体现在底部泛光高度） */
 .ptt-card.live{
-  border-color:rgba(74,222,128,calc(.22 + var(--lvl) * .58));
-  box-shadow:0 0 14px rgba(34,197,94,.25), inset 0 0 0 1px rgba(74,222,128,.16), var(--shadow-sm);
-  box-shadow:0 0 calc(var(--lvl) * 26px) rgba(34,197,94,calc(var(--lvl) * .45)),
-    inset 0 0 calc(var(--lvl) * 90px) rgba(34,197,94,calc(var(--lvl) * .22)),
+  border-color:rgba(74,222,128,.5);
+  box-shadow:0 0 16px rgba(34,197,94,.26),
+    inset 0 0 24px rgba(34,197,94,.10),
+    0 0 0 1px rgba(34,197,94,.42),
     var(--shadow-sm);
 }
 .ptt-card.live::after{opacity:.9}
@@ -1496,14 +1496,14 @@ th{font-size:12px}
 .audio-card{--lvl:0;transition:border-color .1s linear,box-shadow .1s linear}
 .audio-card::after{content:"";position:absolute;left:0;right:0;bottom:0;height:calc(8% + var(--lvl) * 92%);
   border-radius:inherit;pointer-events:none;opacity:0;
-  background:linear-gradient(0deg, rgba(56,189,248,.32), rgba(56,189,248,.13) 55%, rgba(56,189,248,0));
+  background:linear-gradient(0deg, rgba(56,189,248,.66), rgba(56,189,248,.32) 35%, rgba(56,189,248,0));
   transition:height .1s linear,opacity .12s linear}
-.audio-card.live{border-color:rgba(56,189,248,.5)}
+/* 收听卡片：同样只让底部泛光跟随音量，外圈光晕固定 */
 .audio-card.live{
-  border-color:rgba(56,189,248,calc(.22 + var(--lvl) * .55));
-  box-shadow:0 0 14px rgba(56,189,248,.22), inset 0 0 0 1px rgba(56,189,248,.14), var(--shadow-sm);
-  box-shadow:0 0 calc(var(--lvl) * 24px) rgba(56,189,248,calc(var(--lvl) * .42)),
-    inset 0 0 calc(var(--lvl) * 80px) rgba(56,189,248,calc(var(--lvl) * .20)),
+  border-color:rgba(56,189,248,.5);
+  box-shadow:0 0 16px rgba(56,189,248,.24),
+    inset 0 0 24px rgba(56,189,248,.10),
+    0 0 0 1px rgba(56,189,248,.42),
     var(--shadow-sm);
 }
 .audio-card.live::after{opacity:.9}
