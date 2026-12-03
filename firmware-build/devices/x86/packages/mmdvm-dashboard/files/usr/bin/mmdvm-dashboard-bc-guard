@@ -10,15 +10,20 @@ UC=/usr/bin/ucode
 [ -f "$P" ] || exit 0
 [ -x "$UC" ] || exit 0
 
-# ucode 预编译字节码的 magic 为 1b 75 63 62（ESC + "ucb"）：
-# 必须精确匹配文件头 4 字节，不能用 head -c 64 | grep -q ucb 的宽松匹配。
+# ucode 预编译字节码的 magic 为 1b 75 63 62（ESC + "ucb"）。
+# ucode -c 会保留脚本首行 shebang（"#!/usr/bin/env ucode\n" 共 20 字节），
+# 此时 magic 位于第 21 字节；不带 shebang 的源码编译结果则在第 1 字节。
+# 两个位置都要识别，否则会把已编译文件当成源码，每 5 分钟重编一次并写回 170KB。
 is_bc=0
 if command -v od >/dev/null 2>&1; then
 	magic=$(od -An -tx1 -N4 "$P" 2>/dev/null | tr -d ' \t\n')
 	[ "$magic" = "1b756362" ] && is_bc=1
+	magic=$(od -An -tx1 -j20 -N4 "$P" 2>/dev/null | tr -d ' \t\n')
+	[ "$magic" = "1b756362" ] && is_bc=1
 else
 	# 极简固件没有 od 时，用固定字符串精确比对前 4 字节（长度相同即完全相等）
 	head -c 4 "$P" 2>/dev/null | grep -qF "$(printf '\033ucb')" && is_bc=1
+	tail -c +21 "$P" 2>/dev/null | head -c 4 | grep -qF "$(printf '\033ucb')" && is_bc=1
 fi
 if [ "$is_bc" -eq 1 ]; then
 	# 已是字节码：解释器没升级就结束

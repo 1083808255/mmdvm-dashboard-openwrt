@@ -203,11 +203,19 @@ function writeCache(path, obj) {
 	FS.writefile(tmp, sprintf("%J", obj));
 	FS.rename(tmp, path);
 }
+/* 缓存年龄：开机瞬间系统时钟往往还没被 ntpd 校正（可能快出几个小时），
+   这期间写入的缓存 t / mtime 就落在未来，time() - t 为负。
+   负年龄会让所有 TTL 判断永远命中，页面卡死在开机那一帧（实时通联、通联记录为空）。
+   未来时间一律按「已过期」处理。 */
+function ageOf(t) {
+	let a = time() - (+(t ?? 0));
+	return (a < -1) ? 999999999 : a;
+}
 /* 镜像文件是否该刷新：不存在或已超过 sec 秒。解析态每秒都在变，
    但不能每秒写 flash，所以按时间节流；重启后最多重解析节流窗口内的日志。 */
 function mirrorDue(path, sec) {
 	let st = FS.stat(path);
-	return (st == null) || (time() - (+st.mtime) >= sec);
+	return (st == null) || (ageOf(st.mtime) >= sec);
 }
 /* 短缓存：来源日志签名变化立即失效（优先判断，保证新通话不被 TTL 拖住），
    日志未变化时才按 ttl 复用，命中时不再 fork / 解析日志 */
@@ -217,7 +225,7 @@ function shortGet(path, ttl, file) {
 	let v = json(d);
 	if (type(v) != "object" || v == null || v.body == null) return null;
 	if (length(file) && (v.file != file || v.sig != fileSig(file))) return null;
-	if (time() - (v.t ?? 0) > ttl) return null;
+	if (ageOf(v.t) > ttl) return null;
 	return v.body;
 }
 function shortPut(path, body, file) {
@@ -240,7 +248,7 @@ function staleGet(path, maxAge) {
 	let v = null;
 	try { v = json(d); } catch (e) { v = null; }
 	if (type(v) != "object" || v == null || v.body == null) return null;
-	if (time() - (v.t ?? 0) > maxAge) return null;
+	if (ageOf(v.t) > maxAge) return null;
 	return v.body;
 }
 /* 单飞锁：同名端点已有实例在跑（锁未过期）时返回 true，调用方应直接退回缓存，
@@ -252,7 +260,7 @@ function inFlightDone(name) { sh("rm -rf " + sq(lockDir(name))); }
    不会像 inFlight() 那样顺手抢到锁把对方挡住。 */
 function lockHeld(name, stale) {
 	let t = trim(sh("cat " + sq(lockDir(name) + "/t") + " 2>/dev/null"));
-	return length(t) && (time() - int(t)) < stale;
+	return length(t) && (ageOf(int(t)) < stale);
 }
 /* 原子锁：mkdir 只有一个进程能成功，避免 read-then-write 的竞态。
    锁目录里的时间戳只作进程崩溃后的兜底；正常完成时由调用方 inFlightDone 立即释放。 */
@@ -266,7 +274,7 @@ function inFlight(name, stale) {
 	/* 目录已存在：时间戳有效说明确实有实例在跑；过期则删除后重试一次，
 	   避免进程崩溃后锁永久卡死。 */
 	let t = trim(sh("cat " + sq(d + "/t") + " 2>/dev/null"));
-	if (length(t) && (time() - int(t)) < stale) return true;
+	if (length(t) && (ageOf(int(t)) < stale)) return true;
 	sh("rm -rf " + sq(d));
 	return trim(sh(grab)) == "ok" ? false : true;
 }
@@ -328,7 +336,7 @@ function memoGet(k, ttl) {
 	if (type(m) != "object" || m == null) return null;
 	let e = m[k];
 	if (e == null || type(e) != "object") return null;
-	if (time() - (e.t ?? 0) > ttl) return null;
+	if (ageOf(e.t) > ttl) return null;
 	return e.v;
 }
 function memoPut(k, v) {
@@ -632,7 +640,7 @@ function addrCached(lat, lon) {
 	if (type(c) != "object" || c == null) return "";
 	let e = c[key];
 	if (e == null || !length(e.addr ?? "")) return "";
-	if (time() - (e.t ?? 0) >= GEO_TTL) return "";
+	if (ageOf(e.t) >= GEO_TTL) return "";
 	return e.addr;
 }
 /* 后台进程查地址，不阻塞实时接口；同一网格 60 秒内只触发一次 */
@@ -1683,7 +1691,7 @@ function cmdStatus() {
 	try { mdCache = json(FS.readfile("/tmp/dashboard_modem.json") ?? ""); } catch (e) { mdCache = null; }
 	/* 解析成功缓存 6 小时；解析失败（如刚重启时日志还没写入）只缓存 2 分钟 */
 	let mdTtl = (type(mdCache) == "object" && mdCache != null && length(mdCache.type ?? "") ? 21600 : 120);
-	if (type(mdCache) == "object" && mdCache != null && (time() - (+(mdCache.t ?? 0))) <= mdTtl) {
+	if (type(mdCache) == "object" && mdCache != null && ageOf(mdCache.t) <= mdTtl) {
 		modemType = mdCache.type ?? "";
 		modemFw = mdCache.fw ?? "";
 	} else {
@@ -2307,7 +2315,7 @@ function cmdLastheard() {
 		let v = json(cc);
 		if (type(v) == "object" && type(v.body) == "array") {
 			cachedBody = v.body;
-			cachedAge = time() - (v.t ?? 0);
+			cachedAge = ageOf(v.t);
 			/* live 写入的缓存带 live=1：其中的记录已由实时轮询增量并入，日志后续变化
 			   只是通话中的音频行，不会改变历史列表；页面关掉后再回来也会先跑一次 live
 			   把新记录并进来，所以这里无需按时间作废。
@@ -2999,7 +3007,7 @@ function otaCacheGet(ttl, url) {
 	try { v = json(d); } catch (e) { v = null; }
 	if (type(v) != "object" || v == null) return null;
 	if ((v.url ?? "") != url) return null;
-	if (ttl > 0 && (time() - (+(v.t ?? 0))) > ttl) return null;
+	if (ttl > 0 && ageOf(v.t) > ttl) return null;
 	return (type(v.m) == "object") ? v.m : null;
 }
 function otaCachePut(url, m) {
@@ -3012,7 +3020,7 @@ function otaFailGet(url, ttl) {
 	let v = null;
 	try { v = json(d); } catch (e) { v = null; }
 	if (type(v) != "object" || v == null || v.url != url) return false;
-	return (time() - (+(v.t ?? 0))) <= ttl;
+	return ageOf(v.t) <= ttl;
 }
 function otaFailPut(url) {
 	FS.writefile(OTA_FAIL_CACHE, sprintf("%J", { t: time(), url: url }) + "\n");
@@ -3359,7 +3367,7 @@ function cmdFw() {
 			try { c = json(cd); } catch (e) { c = null; }
 			if (type(c) != "object" || c == null) c = null;
 		}
-		if (c != null && c.key == ckey && time() - (c.t ?? 0) <= FWCHECK_TTL && c.body != null)
+		if (c != null && c.key == ckey && ageOf(c.t) <= FWCHECK_TTL && c.body != null)
 			return out(c.body);
 		/* 检查本身最长可能走 4 个公网源；未结束前直接返回旧结果或 pending，不并发 */
 		if (inFlight("fwcheck", 45)) {
