@@ -22,18 +22,30 @@
 #include <linux/if_packet.h>
 #include <net/ethernet.h>
 #include <net/if.h>
+#include <cstdarg>
+#include <deque>
+#include <array>
+#include <sys/wait.h>
 
 #define USE_DMR
 #include "AMBEFEC.cpp"
 #include "Golay24128.h"
-extern "C" {
-#include <mbelib-neo/mbelib.h>
-}
+#include "DMRDefines.h"
+#include "DMRLC.h"
+#include "DMRFullLC.h"
+#include "DMREMB.h"
+#include "DMRSlotType.h"
+#include "Sync.h"
 #include "Utils.h"
-unsigned int CUtils::countBits(unsigned int v) {
-	unsigned int c = 0;
-	while (v) { c += (v & 1U); v >>= 1U; }
-	return c;
+
+// MMDVMHost 的编码模块会调用 ::Log()，这里给一个最小实现，避免引入完整日志子系统
+void Log(unsigned int level, const char* fmt, ...) {
+	(void)level;
+	va_list ap;
+	va_start(ap, fmt);
+	vfprintf(stderr, fmt, ap);
+	va_end(ap);
+	fputc('\n', stderr);
 }
 
 // ---------------- AMBE 解码 ----------------
@@ -116,7 +128,15 @@ static std::string base64(const unsigned char* in, size_t n) {
 
 // ---------------- WebSocket ----------------
 // wantSlot: 0=自动（跟随最近活跃通联）, 1/2=只收听指定时隙
-struct Client { int fd; bool handshaken; int wantSlot; uint64_t curKey; double curSince; double slotStamp; };
+struct Client {
+	int fd;
+	bool handshaken;
+	int wantSlot;
+	uint64_t curKey;
+	double curSince;
+	double slotStamp;
+	std::vector<unsigned char> inbuf;
+};
 static std::vector<Client> clients;
 
 static bool sendAll(int fd, const void* buf, size_t n) {
@@ -149,14 +169,12 @@ static bool wsTextTo(int fd, const char* s) { return wsSend(fd, 1, s, strlen(s))
 struct Call {
 	uint32_t stream, src, dst;
 	int slot;
-	mbe_parms cur, prev, enh;
 	std::vector<short> pcm;
 	double lastVoice;
 	int errBits, frames, lastSeq;
 	double lastSeqTime;
-	Call() : stream(0), src(0), dst(0), slot(0), lastVoice(0), errBits(0), frames(0), lastSeq(-1), lastSeqTime(0) {
-		mbe_initMbeParms(&cur, &prev, &enh);
-	}
+	int decSeq;          // 上一个参与解码的 DMRD 序号，用于识别丢失的突发
+	Call() : stream(0), src(0), dst(0), slot(0), lastVoice(0), errBits(0), frames(0), lastSeq(-1), lastSeqTime(0), decSeq(-1) {}
 };
 static std::map<uint64_t, Call> calls;
 static uint64_t decodeKey = 0;   // 当前正在解码的通联
@@ -168,17 +186,116 @@ static double nowSec() {
 static double lastFlush = 0;
 static double lastPing = 0;
 
-// 使用 mbelib-neo 解码一路通联
+// ---------------- md380 编解码子进程 ----------------
+// 板端自带 qemu-arm-static + md380-emu（ARM 静态二进制），通过管道做流式编解码。
+#define MD380_QEMU "/usr/lib/md380/qemu-arm-static"
+#define MD380_EMU  "/usr/lib/md380/md380-emu"
+
+struct Proc {
+	pid_t pid;
+	int in;
+	int out;
+	Proc() : pid(-1), in(-1), out(-1) {}
+};
+static Proc decProc;
+static Proc encProc;
+static uint64_t decCurKey = 0;
+
+static bool writeFull(int fd, const void* buf, size_t n) {
+	const unsigned char* p = (const unsigned char*)buf;
+	while (n > 0) {
+		ssize_t k = write(fd, p, n);
+		if (k < 0) {
+			if (errno == EINTR) continue;
+			return false;
+		}
+		if (k == 0) return false;
+		p += k; n -= (size_t)k;
+	}
+	return true;
+}
+// 带超时的读，子进程异常退出时不至于把主循环卡死
+static bool readFull(int fd, void* buf, size_t n, int ms) {
+	unsigned char* p = (unsigned char*)buf;
+	while (n > 0) {
+		fd_set rf; FD_ZERO(&rf); FD_SET(fd, &rf);
+		struct timeval tv; tv.tv_sec = ms / 1000; tv.tv_usec = (ms % 1000) * 1000;
+		int r = select(fd + 1, &rf, NULL, NULL, &tv);
+		if (r <= 0) return false;
+		ssize_t k = read(fd, p, n);
+		if (k <= 0) return false;
+		p += k; n -= (size_t)k;
+	}
+	return true;
+}
+static bool procOpen(Proc& pr, const char* mode) {
+	int pin[2], pout[2];
+	if (pipe(pin) < 0) return false;
+	if (pipe(pout) < 0) { close(pin[0]); close(pin[1]); return false; }
+	pid_t pid = fork();
+	if (pid == 0) {
+		dup2(pin[0], STDIN_FILENO);
+		dup2(pout[1], STDOUT_FILENO);
+		close(pin[0]); close(pin[1]);
+		close(pout[0]); close(pout[1]);
+		execl(MD380_QEMU, MD380_QEMU, MD380_EMU, mode, (char*)NULL);
+		_exit(127);
+	}
+	close(pin[0]);
+	close(pout[1]);
+	if (pid < 0) { close(pin[1]); close(pout[0]); return false; }
+	pr.pid = pid; pr.in = pin[1]; pr.out = pout[0];
+	return true;
+}
+static void procClose(Proc& pr) {
+	if (pr.in >= 0) close(pr.in);
+	if (pr.out >= 0) close(pr.out);
+	if (pr.pid > 0) { kill(pr.pid, SIGKILL); waitpid(pr.pid, NULL, 0); }
+	pr.pid = -1; pr.in = -1; pr.out = -1;
+}
+
+// 49 位 AMBE 参数 → md380 的 8 字节 .amb 帧：bit0..47 放 byte1..6，bit48 放 byte7 的 bit0
+static void pack49(const char d49[49], unsigned char out[8]) {
+	memset(out, 0, 8);
+	for (int i = 0; i < 48; i++)
+		if (d49[i]) out[1 + (i >> 3)] |= (unsigned char)(0x80 >> (i & 7));
+	if (d49[48]) out[7] |= 0x01;
+}
+// 8 字节 .amb 帧 → 49 位
+static void unpack49(const unsigned char in[8], char d49[49]) {
+	for (int i = 0; i < 48; i++) d49[i] = (in[1 + (i >> 3)] >> (7 - (i & 7))) & 1;
+	d49[48] = in[7] & 1;
+}
+
+static bool decStart() {
+	procClose(decProc);
+	if (!procOpen(decProc, "-d")) return false;
+	// 解码器先读 4 字节 .amb 头
+	return writeFull(decProc.in, ".amb", 4);
+}
+
+// 用 md380 解码一路通联（切换到别的通联时重启解码器，清掉旧状态）
 static void decodeForCall(const unsigned char* voice, Call& c) {
+	if (decCurKey != decodeKey || decProc.pid <= 0) {
+		procClose(decProc);
+		decCurKey = 0;
+		if (!decStart()) return;
+		decCurKey = decodeKey;
+	}
+	unsigned char in[24];
 	for (int sub = 0; sub < 3; sub++) {
 		char d49[49];
 		int e = 0;
 		extract49(voice, sub, d49, e);
 		c.errBits += e;
+		pack49(d49, in + sub * 8);
+	}
+	if (!writeFull(decProc.in, in, 24)) { procClose(decProc); decCurKey = 0; return; }
+	for (int sub = 0; sub < 3; sub++) {
+		unsigned char out[320];
+		if (!readFull(decProc.out, out, 320, 300)) { procClose(decProc); decCurKey = 0; return; }
 		short pcm[160];
-		mbe_process_result result = {0};
-		int rc = mbe_processAmbe2450Data(pcm, &result, d49, &c.cur, &c.prev, &c.enh);
-		if (rc < 0) continue;   // 解码失败的帧直接丢弃
+		memcpy(pcm, out, sizeof(pcm));
 		c.pcm.insert(c.pcm.end(), pcm, pcm + 160);
 	}
 }
@@ -251,59 +368,46 @@ static void handleDMRD(const unsigned char* p, size_t len) {
 		}
 	}
 	if (key != decodeKey) return;
+	/* 网络侧丢包时 DMRD 序号会出现空洞。按丢失的突发数补等长静音，
+	   让 PCM 时间轴与真实时间对齐；否则客户端会把不足实时的音频
+	   当成连续流播放，攒的缓冲很快排空，听感就是频繁卡顿。 */
+	if (c.decSeq >= 0) {
+		int miss = ((unsigned char)p[4] - (unsigned char)c.decSeq) & 0xFF;
+		if (miss > 1 && miss <= 40)
+			c.pcm.insert(c.pcm.end(), (size_t)(miss - 1) * 480, (short)0);
+	}
+	c.decSeq = p[4];
 	decodeForCall(p + 20, c);
 }
 
 static void flushAudio() {
-	// 自动模式跟随最近活跃通联；指定时隙时只播该时隙
-	uint64_t autoKey = 0;
-	double autoT = 0;
-	for (auto& kv : calls)
-		if (kv.second.lastVoice > autoT) { autoT = kv.second.lastVoice; autoKey = kv.first; }
-	// 解码器只处理一路，自动播放跟随它，保证有解码输出的那一路能被听到
-	if (decodeKey && calls.count(decodeKey) && nowSec() - calls[decodeKey].lastVoice < 2) autoKey = decodeKey;
+	/* 解码器只有一路，音频也只会产生在 decodeKey 这一路上。
+	   因此所有客户端都必须收听「正在解码的那一路」：自动模式直接跟随解码器，
+	   锁定时隙时只在该路刚好属于该时隙时收听，否则显示空闲。
+	   以前给客户端挂「最近活跃通联」再靠呼号/目标保持，会在时隙切换后把客户端
+	   钉在没有解码输出的另一路上（界面接收中但始终无声），只能刷新页面才恢复。 */
+	auto itd = calls.find(decodeKey);
+	bool decAlive = decodeKey && itd != calls.end() && nowSec() - itd->second.lastVoice < 1.0;
+	uint64_t liveKey = decAlive ? decodeKey : 0;
+	int liveSlot = decAlive ? itd->second.slot : 0;
 
 	for (size_t i = clients.size(); i-- > 0;) {
 		Client& cl = clients[i];
 		if (!cl.handshaken) continue;
 		uint64_t target = 0;
-		if (cl.wantSlot > 0) {
-			double bestT = 0;
-			for (auto& kv : calls)
-				if (kv.second.slot == cl.wantSlot && kv.second.lastVoice > bestT) { bestT = kv.second.lastVoice; target = kv.first; }
-			/* 与实际解码的那一路保持一致，避免界面显示「接收中」却听不到声音 */
-			if (decodeKey && calls.count(decodeKey)) {
-				Call& ec = calls[decodeKey];
-				if (ec.slot == cl.wantSlot && nowSec() - ec.lastVoice < 0.8) target = decodeKey;
-			}
-		} else {
-			target = autoKey;
-		}
+		if (liveKey && (cl.wantSlot == 0 || cl.wantSlot == liveSlot)) target = liveKey;
 		if (target != cl.curKey) {
-			/* 同一通联常同时出现在两个时隙（两个 stream 交替来包，呼号与目标相同），
-			   此时保持当前一路，避免每 100ms 来回切换导致前端反复重置音频；
-			   真正换人时也至少停留 1 秒，防止两路并发时抖动。 */
-			double t = nowSec();
-			auto itc = calls.find(cl.curKey);
-			if (target && itc != calls.end()) {
-				const Call& cur = itc->second;
-				const Call& nc = calls[target];
-				if (nc.src == cur.src && nc.dst == cur.dst) target = cl.curKey;
-				else if (t - cl.curSince < 1.0) target = cl.curKey;
-			}
-			if (target != cl.curKey) {
-				bool ok = target ? sendCallInfoTo(cl.fd, calls[target]) : wsTextTo(cl.fd, "{\"type\":\"end\"}");
-				if (!ok) { close(cl.fd); clients.erase(clients.begin() + i); continue; }
-				cl.curKey = target;
-				cl.curSince = t;
-			}
+			bool ok = target ? sendCallInfoTo(cl.fd, calls[target]) : wsTextTo(cl.fd, "{\"type\":\"end\"}");
+			if (!ok) { close(cl.fd); clients.erase(clients.begin() + i); continue; }
+			cl.curKey = target;
+			cl.curSince = nowSec();
 		}
 	}
 
 	// 下发音频：每路只发给正在收听它的客户端，无人收听则丢弃，避免缓存堆积
 	for (auto& kv : calls) {
 		Call& c = kv.second;
-		if (c.pcm.size() < 800) continue;   // 攒够 100ms 再发
+		if (c.pcm.empty()) continue;
 		for (size_t i = clients.size(); i-- > 0;) {
 			Client& cl = clients[i];
 			if (!cl.handshaken || cl.curKey != kv.first) continue;
@@ -332,44 +436,315 @@ static void reapCalls() {
 	}
 }
 
-// 解析浏览器发来的文本帧（客户端帧带掩码），提取 {"type":"slot","slot":N}
+// ---------------- 发送：md380 编码 → DMRD 注入 DMRGateway ----------------
+static int txSock = -1;
+static struct sockaddr_in txAddr;
+static uint32_t txSrcId = 0;     // 来自 /etc/mmdvm/MMDVM.ini 的 [General] Id
+
+struct Tx {
+	bool active;
+	bool priv;                    // true=私呼（单呼），false=组呼
+	int slot;
+	uint32_t dst, stream;
+	unsigned char seq;
+	int n;                        // 语音突发序号 0..5
+	std::vector<unsigned char> pcm;
+	double nextBurst;
+	Tx() : active(false), priv(false), slot(1), dst(0), stream(0), seq(0), n(0), nextBurst(0) {}
+};
+static Tx tx;
+
+static void writeBits(unsigned char* burst, const unsigned int* tbl, int n, int sub, unsigned int v, int top) {
+	for (int i = 0; i < n; i++) {
+		unsigned int pos = tbl[i];
+		if (sub == 1) { pos += 72U; if (pos >= 108U) pos += 48U; }
+		else if (sub == 2) pos += 192U;
+		unsigned char mask = (unsigned char)(0x80 >> (pos & 7));
+		if ((v >> (top - i)) & 1U) burst[pos >> 3] |= mask;
+		else burst[pos >> 3] &= (unsigned char)~mask;
+	}
+}
+// 49 位 AMBE 参数 → 33 字节突发的某个子帧（A/B 加 Golay 与 PRNG）
+static void encode49(const char d49[49], unsigned char* burst, int sub) {
+	unsigned int a = 0, b = 0, c = 0;
+	for (int i = 0; i < 12; i++) a = (a << 1) | (d49[i] & 1);
+	for (int i = 0; i < 12; i++) b = (b << 1) | (d49[12 + i] & 1);
+	for (int i = 0; i < 25; i++) c = (c << 1) | (d49[24 + i] & 1);
+	unsigned int ea = CGolay24128::encode24128(a);
+	unsigned int p = PRNG_TABLE[a] >> 1;
+	unsigned int eb = (CGolay24128::encode23127(b) >> 1) ^ p;
+	writeBits(burst, DMR_A_TABLE, 24, sub, ea, 23);
+	writeBits(burst, DMR_B_TABLE, 23, sub, eb, 22);
+	writeBits(burst, DMR_C_TABLE, 25, sub, c, 24);
+}
+
+static void sendDMRD(unsigned char flags, const unsigned char* burst) {
+	if (txSock < 0) {
+		txSock = socket(AF_INET, SOCK_DGRAM, 0);
+		if (txSock < 0) return;
+		struct sockaddr_in a;
+		memset(&a, 0, sizeof(a));
+		a.sin_family = AF_INET;
+		a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+		a.sin_port = htons(62041);      // 固定源端口，DMRGateway 据此放行
+		if (bind(txSock, (struct sockaddr*)&a, sizeof(a)) < 0) {
+			close(txSock); txSock = -1; return;
+		}
+		memset(&txAddr, 0, sizeof(txAddr));
+		txAddr.sin_family = AF_INET;
+		txAddr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+		txAddr.sin_port = htons(62031); // DMRGateway 的 MMDVM 端口
+	}
+	unsigned char p[55];
+	memset(p, 0, sizeof(p));
+	memcpy(p, "DMRD", 4);
+	p[4] = tx.seq++;
+	p[5] = (txSrcId >> 16) & 0xFF; p[6] = (txSrcId >> 8) & 0xFF; p[7] = txSrcId & 0xFF;
+	p[8] = (tx.dst >> 16) & 0xFF; p[9] = (tx.dst >> 8) & 0xFF; p[10] = tx.dst & 0xFF;
+	p[15] = flags;
+	p[16] = (tx.stream >> 24) & 0xFF; p[17] = (tx.stream >> 16) & 0xFF;
+	p[18] = (tx.stream >> 8) & 0xFF; p[19] = tx.stream & 0xFF;
+	memcpy(p + 20, burst, 33);
+	sendto(txSock, p, sizeof(p), 0, (struct sockaddr*)&txAddr, sizeof(txAddr));
+}
+
+static void txSendLC(unsigned char type) {
+	unsigned char burst[33];
+	memset(burst, 0, sizeof(burst));
+	CDMRFullLC full;
+	CDMRLC lc(tx.priv ? FLCO::USER_USER : FLCO::GROUP, txSrcId, tx.dst);
+	full.encode(lc, burst, type);
+	unsigned char flags = (unsigned char)(0x20U | type);
+	if (tx.priv) flags |= 0x40U;
+	if (tx.slot == 2) flags |= 0x80U;
+	sendDMRD(flags, burst);
+}
+
+static bool encStart() {
+	procClose(encProc);
+	if (!procOpen(encProc, "-e")) return false;
+	unsigned char hdr[4];
+	return readFull(encProc.out, hdr, 4, 2000);
+}
+// 编码器丢弃前 26 帧输出，先灌 26 帧静音，之后 1 帧进 1 帧出（仅在进程启动后做一次）
+static bool encWarm() {
+	static const unsigned char zero[320] = {0};
+	for (int i = 0; i < 26; i++)
+		if (!writeFull(encProc.in, zero, 320)) return false;
+	return true;
+}
+static bool encReady() {
+	if (encProc.pid > 0) return true;
+	return encStart() && encWarm();
+}
+static bool encFrame(const unsigned char* pcm, char d49[49]) {
+	if (encProc.pid <= 0) return false;
+	if (!writeFull(encProc.in, pcm, 320)) return false;
+	unsigned char amb[8];
+	if (!readFull(encProc.out, amb, 8, 1000)) return false;
+	unpack49(amb, d49);
+	return true;
+}
+
+static void txStop() {
+	if (!tx.active) return;
+	txSendLC(DT_TERMINATOR_WITH_LC);
+	tx.active = false;
+	tx.pcm.clear();
+}
+
+static void txStart(int slot, uint32_t dst, bool priv) {
+	if (tx.active) txStop();
+	if (txSrcId == 0) { fprintf(stderr, "tx: source id unavailable\n"); return; }
+	if (!encReady()) { fprintf(stderr, "tx: md380 encoder unavailable\n"); return; }
+	tx.active = true;
+	tx.priv = priv;
+	tx.slot = (slot == 2) ? 2 : 1;
+	tx.dst = dst;
+	tx.stream = (uint32_t)(nowSec() * 1000.0) ^ ((uint32_t)getpid() << 16);
+	tx.seq = (unsigned char)(tx.stream & 0xFF);
+	tx.n = 0;
+	tx.pcm.clear();
+	txSendLC(DT_VOICE_LC_HEADER);
+	tx.nextBurst = nowSec() + 0.06;
+}
+
+static void txVoiceBurst() {
+	unsigned char burst[33];
+	memset(burst, 0, sizeof(burst));
+	for (int sub = 0; sub < 3; sub++) {
+		unsigned char pcm[320];
+		if (tx.pcm.size() >= 320) {
+			memcpy(pcm, tx.pcm.data(), 320);
+			tx.pcm.erase(tx.pcm.begin(), tx.pcm.begin() + 320);
+		} else {
+			memset(pcm, 0, sizeof(pcm));   // 网络抖动导致缺帧时用静音补足
+		}
+		char d49[49];
+		if (!encFrame(pcm, d49)) { procClose(encProc); tx.active = false; return; }
+		encode49(d49, burst, sub);
+	}
+	unsigned char flags = (tx.slot == 2) ? 0x80U : 0x00U;
+	if (tx.priv) flags |= 0x40U;
+	int n = tx.n;
+	if (n == 0) {
+		CSync::addDMRAudioSync(burst, false);
+		flags |= 0x10U;
+	} else {
+		CDMREMB emb;
+		emb.setColorCode(0U);
+		emb.setPI(false);
+		emb.setLCSS((unsigned char)n);
+		emb.getData(burst);
+		flags |= (unsigned char)n;
+	}
+	sendDMRD(flags, burst);
+	tx.n = (n + 1) % 6;
+}
+
+static void txPushPcm(const unsigned char* p, size_t n) {
+	if (!tx.active) return;
+	tx.pcm.insert(tx.pcm.end(), p, p + n);
+	size_t cap = 320 * 200;   // 最多缓存 4 秒，超出丢最旧的
+	if (tx.pcm.size() > cap) tx.pcm.erase(tx.pcm.begin(), tx.pcm.begin() + (tx.pcm.size() - cap));
+}
+
+// 主循环按 60ms 节拍驱动发送
+static void txPump() {
+	if (!tx.active) return;
+	double t = nowSec();
+	int guard = 0;
+	while (tx.nextBurst <= t && tx.active && guard++ < 5) {
+		txVoiceBurst();
+		tx.nextBurst += 0.06;
+	}
+	if (t - tx.nextBurst > 0.3) tx.nextBurst = t + 0.06;   // 落后太多就重新对齐
+}
+
+// 解析浏览器帧（客户端帧带掩码）。opcode 1=文本指令，2=二进制 8kHz PCM
 static void handleClientFrame(Client& cl, const unsigned char* d, size_t n) {
 	if (n < 2) return;
-	if ((d[0] & 0x0F) != 1) return;          // 只处理文本帧
+	int op = d[0] & 0x0F;
 	bool masked = (d[1] & 0x80) != 0;
 	size_t off = 2, len = d[1] & 0x7F;
 	if (len == 126) { if (n < 4) return; len = ((size_t)d[2] << 8) | d[3]; off = 4; }
 	else if (len == 127) return;
 	unsigned char mask[4] = {0, 0, 0, 0};
 	if (masked) { if (n < off + 4) return; memcpy(mask, d + off, 4); off += 4; }
-	if (n < off + len) len = n - off;
-	if (len >= 200) len = 199;
-	char s[200];
+	if (n < off + len) return;
+
+	if (op == 2) {
+		if (len == 0) return;
+		std::vector<unsigned char> buf(len);
+		for (size_t k = 0; k < len; k++) buf[k] = (unsigned char)(d[off + k] ^ mask[k & 3]);
+		txPushPcm(buf.data(), buf.size());
+		return;
+	}
+	if (op != 1) return;
+	if (len >= 300) len = 299;
+	char s[300];
 	for (size_t k = 0; k < len; k++) s[k] = (char)(d[off + k] ^ mask[k & 3]);
 	s[len] = 0;
+
+	// 时隙选择
 	const char* sp = strstr(s, "\"slot\"");
-	if (!sp) return;
-	const char* colon = strchr(sp, ':');
-	if (!colon) return;
-	int v = atoi(colon + 1);
-	if (v < 0 || v > 2) return;
-	int oldSlot = cl.wantSlot;
-	cl.wantSlot = v;
-	cl.slotStamp = nowSec();
-	cl.curKey = 0;   // 重新下发通联信息，前端据此切换标题
-	cl.curSince = 0;
-	/* 切换时隙后立即重新选路：否则解码器可能仍停在原时隙，新时隙会一直没声音。
-	   同时先给前端发结束信号，新时隙空闲时界面才能回到「空闲中」 */
-	if (v != oldSlot) {
-		wsTextTo(cl.fd, "{\"type\":\"end\"}");
-		decodeKey = 0;
+	if (sp) {
+		const char* colon = strchr(sp, ':');
+		if (colon) {
+			int v = atoi(colon + 1);
+			if (v >= 0 && v <= 2 && v != cl.wantSlot) {
+				int oldSlot = cl.wantSlot;
+				cl.wantSlot = v;
+				cl.slotStamp = nowSec();
+				cl.curKey = 0;
+				cl.curSince = 0;
+				if (v != oldSlot) {
+					wsTextTo(cl.fd, "{\"type\":\"end\"}");
+					decodeKey = 0;
+				}
+			}
+		}
 	}
+
+	// PTT
+	const char* pp = strstr(s, "\"ptt\"");
+	if (!pp) return;
+	const char* on = strstr(s, "\"on\"");
+	bool press = false;
+	if (on) {
+		const char* c = strchr(on, ':');
+		if (c) { c++; while (*c == ' ') c++; press = (*c == 't'); }
+	}
+	if (!press) { txStop(); return; }
+	uint32_t dst = tx.dst;
+	const char* dp = strstr(s, "\"dst\"");
+	if (dp) {
+		const char* c = strchr(dp, ':');
+		if (c) dst = (uint32_t)strtoul(c + 1, NULL, 10);
+	}
+	if (dst == 0 || dst > 0xFFFFFFU) { fprintf(stderr, "tx: invalid dst\n"); return; }
+	bool priv = false;
+	const char* cp = strstr(s, "\"call\"");
+	if (cp) {
+		const char* c = strchr(cp, ':');
+		if (c && strstr(c, "private")) priv = true;
+	}
+	int slot = cl.wantSlot;
+	txStart(slot, dst, priv);
+}
+
+// WebSocket 是字节流，累积后按完整帧切分
+static void clientFeed(Client& cl, const unsigned char* d, size_t n) {
+	cl.inbuf.insert(cl.inbuf.end(), d, d + n);
+	size_t off = 0;
+	while (cl.inbuf.size() - off >= 2) {
+		const unsigned char* f = cl.inbuf.data() + off;
+		size_t need = 2, len = f[1] & 0x7F;
+		bool masked = (f[1] & 0x80) != 0;
+		if (len == 126) {
+			if (cl.inbuf.size() - off < 4) break;
+			len = ((size_t)f[2] << 8) | f[3];
+			need = 4;
+		} else if (len == 127) { cl.inbuf.clear(); return; }
+		need += masked ? 4 : 0;
+		if (cl.inbuf.size() - off < need + len) break;
+		handleClientFrame(cl, f, need + len);
+		off += need + len;
+	}
+	if (off > 0) cl.inbuf.erase(cl.inbuf.begin(), cl.inbuf.begin() + off);
+}
+
+// 读取 MMDVM.ini 的 [General] Id，作为发送时的源 ID
+static uint32_t readIniId(const char* path) {
+	FILE* f = fopen(path, "r");
+	if (!f) return 0;
+	char line[256];
+	bool inGeneral = false;
+	uint32_t id = 0;
+	while (fgets(line, sizeof(line), f)) {
+		char* p = line;
+		while (*p == ' ' || *p == '\t') p++;
+		if (*p == '[') { inGeneral = (strncmp(p, "[General]", 9) == 0); continue; }
+		if (!inGeneral) continue;
+		if ((p[0] == 'I' || p[0] == 'i') && p[1] == 'd') {
+			char* e = strchr(p, '=');
+			if (e) id = (uint32_t)strtoul(e + 1, NULL, 10);
+		}
+	}
+	fclose(f);
+	return id;
 }
 
 int main(int argc, char** argv) {
 	int wsPort = (argc > 1) ? atoi(argv[1]) : 62040;
 	const char* ifname = (argc > 2) ? argv[2] : "lo";
 	signal(SIGPIPE, SIG_IGN);
+
+	txSrcId = readIniId("/etc/mmdvm/MMDVM.ini");
+	if (txSrcId == 0)
+		fprintf(stderr, "dmrstreamd: warning: [General] Id not found, PTT disabled\n");
+	else
+		fprintf(stderr, "dmrstreamd: tx source id %u\n", txSrcId);
 
 	// 抓包 socket
 	int pfd = socket(AF_PACKET, SOCK_RAW, htons(ETH_P_ALL));
@@ -399,7 +774,7 @@ int main(int argc, char** argv) {
 		FD_SET(pfd, &rf); FD_SET(lfd, &rf);
 		int maxfd = pfd > lfd ? pfd : lfd;
 		for (auto& c : clients) { FD_SET(c.fd, &rf); if (c.fd > maxfd) maxfd = c.fd; }
-		struct timeval tv = {0, 100000};
+		struct timeval tv = {0, 20000};   // 20ms 粒度，保证 60ms 的发送节拍
 		int r = select(maxfd + 1, &rf, NULL, NULL, &tv);
 		if (r < 0 && errno != EINTR) { perror("select"); break; }
 
@@ -445,7 +820,7 @@ int main(int argc, char** argv) {
 		for (size_t i = 0; i < clients.size();) {
 			int fd = clients[i].fd;
 			if (FD_ISSET(fd, &rf)) {
-				unsigned char tmp[256];
+				unsigned char tmp[4096];
 				ssize_t n2 = recv(fd, tmp, sizeof(tmp), 0);
 				if (n2 < 0) {
 					// 超时/暂时无数据都不是断线，只有真正出错才关闭
@@ -458,7 +833,7 @@ int main(int argc, char** argv) {
 					close(fd); clients.erase(clients.begin() + i);
 					continue;
 				}
-				handleClientFrame(clients[i], tmp, (size_t)n2);
+				clientFeed(clients[i], tmp, (size_t)n2);
 			}
 			i++;
 		}
@@ -469,13 +844,24 @@ int main(int argc, char** argv) {
 			if (n2 > 0) {
 				// loopback 有伪以太头，直接在包内定位 DMRD
 				for (ssize_t i = 0; i + 55 <= n2; i++) {
-					if (memcmp(pkt + i, "DMRD", 4) == 0) { handleDMRD(pkt + i, (size_t)(n2 - i)); break; }
+					if (memcmp(pkt + i, "DMRD", 4) != 0) continue;
+					// DMRD 前 8 字节是 UDP 头，源端口 62041 是本站注入的发送包，不能当接收音频
+					if (i >= 8) {
+						unsigned int sport = ((unsigned int)pkt[i - 8] << 8) | pkt[i - 7];
+						if (sport == 62041U) break;
+					}
+					handleDMRD(pkt + i, (size_t)(n2 - i));
+					break;
 				}
 			}
 		}
 
+		txPump();
+
 		double t = nowSec();
-		if (t - lastFlush >= 0.1) {
+		// 60ms 一次下发，和 DMR 突发同节奏：每收到一个突发就尽快推给客户端，
+		// 避免按 100ms/≥100ms 攒批导致 100～250ms 的下发抖动
+		if (t - lastFlush >= 0.06) {
 			lastFlush = t;
 			flushAudio();
 			reapCalls();

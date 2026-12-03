@@ -13,7 +13,7 @@ define Package/mmdvm-dashboard
   CATEGORY:=Network
   TITLE:=MMDVM Dashboard (ucode CGI web UI)
   URL:=https://github.com/1083808255/mmdvm-dashboard-openwrt
-  DEPENDS:=+ucode +ucode-mod-fs +uhttpd +uclient-fetch +ca-bundle +libustream-openssl +curl
+  DEPENDS:=+ucode +ucode-mod-fs +uhttpd +uclient-fetch +ca-bundle +libustream-openssl +curl +nginx-ssl +nginx-ssl-util
   PKGARCH:=all
 endef
 
@@ -33,7 +33,7 @@ endef
 define Build/Compile
 endef
 
-DASH_ENDPOINTS:=auth basic calibration configs fw lastheard lhclear live log luci ota page ports services status system tg xlxhosts
+DASH_ENDPOINTS:=auth basic calibration configs fw ids lastheard lhclear live log luci ota page ports services status system tg xlxhosts
 
 define Package/mmdvm-dashboard/install
 	$(INSTALL_DIR) $(1)/www-dash/api
@@ -46,6 +46,7 @@ define Package/mmdvm-dashboard/install
 	$(INSTALL_DIR) $(1)/usr/bin
 	$(INSTALL_BIN) $(PKG_BUILD_DIR)/usr/bin/mmdvm-ids-sync $(1)/usr/bin/mmdvm-ids-sync
 	$(INSTALL_BIN) $(PKG_BUILD_DIR)/usr/bin/mmdvm-ids-lite $(1)/usr/bin/mmdvm-ids-lite
+	$(INSTALL_BIN) $(PKG_BUILD_DIR)/usr/bin/mmdvm-net-wait $(1)/usr/bin/mmdvm-net-wait
 	$(INSTALL_BIN) $(PKG_BUILD_DIR)/usr/bin/mmdvm-radiowo-sync $(1)/usr/bin/mmdvm-radiowo-sync
 	$(INSTALL_BIN) $(PKG_BUILD_DIR)/usr/bin/mmdvm-bg4esi-sync $(1)/usr/bin/mmdvm-bg4esi-sync
 	$(INSTALL_BIN) $(PKG_BUILD_DIR)/usr/bin/mmdvm-log-clean $(1)/usr/bin/mmdvm-log-clean
@@ -56,6 +57,11 @@ define Package/mmdvm-dashboard/install
 	$(INSTALL_BIN) $(PKG_BUILD_DIR)/etc/init.d/mmdvm-bg4esi $(1)/etc/init.d/mmdvm-bg4esi
 	$(INSTALL_BIN) $(PKG_BUILD_DIR)/etc/init.d/mmdvm-ids $(1)/etc/init.d/mmdvm-ids
 	$(INSTALL_BIN) $(PKG_BUILD_DIR)/etc/init.d/mmdvm-ch341 $(1)/etc/init.d/mmdvm-ch341
+	$(INSTALL_BIN) $(PKG_BUILD_DIR)/etc/init.d/mmdvm-tls $(1)/etc/init.d/mmdvm-tls
+	$(INSTALL_DIR) $(1)/etc/nginx
+	$(INSTALL_CONF) $(PKG_BUILD_DIR)/etc/nginx/mmdvm.conf $(1)/etc/nginx/mmdvm.conf
+	$(INSTALL_DIR) $(1)/usr/share/mmdvm-tls
+	$(INSTALL_DATA) $(PKG_BUILD_DIR)/usr/share/mmdvm-tls/der2pem.uc $(1)/usr/share/mmdvm-tls/der2pem.uc
 	$(INSTALL_DIR) $(1)/etc/uci-defaults
 	$(INSTALL_BIN) $(PKG_BUILD_DIR)/etc/uci-defaults/84-mmdvm-rootpass $(1)/etc/uci-defaults/84-mmdvm-rootpass
 	$(INSTALL_BIN) $(PKG_BUILD_DIR)/etc/uci-defaults/88-mmdvm-firewall-forward $(1)/etc/uci-defaults/88-mmdvm-firewall-forward

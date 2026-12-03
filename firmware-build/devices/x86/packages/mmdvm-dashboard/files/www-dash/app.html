@@ -8,6 +8,12 @@
 <meta http-equiv="Expires" content="0">
 <meta name="theme-color" content="#0b0f14">
 <title>MMDVM Dashboard</title>
+<script>
+/* 浏览器只在安全上下文给麦克风：http 访问一律升级到 https（自签证书首次需点“继续前往”） */
+if(location.protocol === 'http:'){
+  location.replace('https://' + location.host + location.pathname + location.search + location.hash);
+}
+</script>
 <style>
 :root{
   --bg:#0b0f14; --bg2:#0f141b; --card:#151c25; --card2:#1a232d;
@@ -572,6 +578,10 @@ select.inp{appearance:auto;-webkit-appearance:auto}
 @media (min-width:861px){ .radio-nets{display:none} }
 /* 电台信息：电脑版呼号与 ID、收发频率各合并为一行 */
 #view-radio .r-pc{display:none}
+/* 呼号库一行：版本内容左移 25px，更新按钮紧随内容右侧 */
+.ids-cell{display:flex;align-items:center;gap:10px;min-width:0}
+.ids-cell #radio-ids-ver{flex:0 0 auto;margin-left:-25px}
+.ids-cell #radio-ids-btn{flex:none}
 @media (min-width:861px){
   #view-radio .r-mobile{display:none}
   #view-radio .r-pc{display:table-row}
@@ -1413,6 +1423,125 @@ th{font-size:12px}
 #authModal.shake .um-box{animation:umIn .16s ease, authShake .32s ease}
 @keyframes authShake{0%,100%{transform:translateX(0)}25%{transform:translateX(-6px)}75%{transform:translateX(6px)}}
 
+/* ===== DMR 实时语音：收听 / 发射 左右两张卡片 ===== */
+.audio-grid{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:14px;align-items:stretch}
+.audio-card,.ptt-card{
+  position:relative;display:flex;flex-direction:column;gap:7px;min-width:0;padding:11px 15px;overflow:hidden;
+  background:
+    radial-gradient(120% 150% at 0% 0%, rgba(var(--glow),.09), transparent 55%),
+    radial-gradient(120% 150% at 100% 0%, rgba(var(--cyan-rgb),.05), transparent 60%),
+    var(--card);
+  box-shadow:var(--shadow-sm), inset 0 1px 0 var(--hairline);
+}
+.ptt-card{
+  background:
+    radial-gradient(120% 150% at 100% 0%, rgba(var(--cyan-rgb),.07), transparent 60%),
+    var(--card);
+  box-shadow:var(--shadow-sm), inset 0 1px 0 var(--hairline);
+}
+/* 顶部一条渐变高光，让卡片有“电平/信号”质感 */
+.audio-card::before,.ptt-card::before{
+  content:"";position:absolute;left:0;right:0;top:0;height:1px;pointer-events:none;
+  background:linear-gradient(90deg,transparent,rgba(var(--glow),.55),rgba(var(--cyan-rgb),.45),transparent);
+}
+.ac-head{display:flex;align-items:center;justify-content:space-between;gap:10px}
+.audio-title{display:flex;align-items:center;gap:8px;font-size:15px;font-weight:700;letter-spacing:.3px;white-space:nowrap}
+.audio-title::before{content:"";width:7px;height:7px;border-radius:50%;flex:none;
+  background:var(--accent);box-shadow:0 0 0 3px rgba(var(--glow),.14)}
+.ptt-card .audio-title::before{background:var(--cyan);box-shadow:0 0 0 3px rgba(var(--cyan-rgb),.14)}
+/* 收听卡片：通联信息作为居中主视觉，和发射卡片同款徽标布局 */
+.audio-status{flex:1;display:flex;align-items:center;justify-content:center;min-height:0;overflow:hidden}
+#dmrAudioCall{font-family:inherit;font-size:inherit;font-weight:inherit;letter-spacing:inherit;white-space:nowrap}
+#dmrAudioTarget{color:var(--muted);font-size:13px;font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+#dmrAudioTarget:empty{display:none}
+.audio-controls{display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-top:auto;min-height:44px}
+.audio-controls .btn{flex:none;white-space:nowrap;border-radius:10px;padding:4px 10px}
+/* 时隙切换：单按钮循环 自动 → 时隙1 → 时隙2 */
+#dmrAudioSlotBtn{min-width:66px;justify-content:center;color:var(--accent);border-color:rgba(var(--glow),.45);background:rgba(var(--glow),.10)}
+#dmrAudioSlotBtn:hover{color:var(--accent);border-color:var(--accent);background:rgba(var(--glow),.18)}
+#dmrAudioBadge{border:1px solid transparent;font:inherit;font-size:12px;line-height:18px;padding:1px 9px;cursor:default;transition:background .18s,color .18s,box-shadow .18s}
+.audio-card.resume-need #dmrAudioBadge{cursor:pointer;box-shadow:0 0 0 1px rgba(251,191,36,.5)}
+/* 发射卡片 */
+.ptt-dst{display:flex;align-items:center;gap:8px;font-size:13px;color:var(--muted);white-space:nowrap;min-width:0}
+.ptt-dst input{width:auto;flex:1 1 84px;min-width:64px;max-width:120px;height:30px;padding:0 10px;border:1px solid var(--border);border-radius:9px;
+  background:var(--card2);color:var(--text);font:inherit;font-size:14px;outline:none;transition:border-color .15s,box-shadow .15s;
+  -moz-appearance:textfield;appearance:textfield}
+/* 去掉数字输入框的加减按钮，只保留键盘输入 */
+.ptt-dst input::-webkit-outer-spin-button,
+.ptt-dst input::-webkit-inner-spin-button{-webkit-appearance:none;margin:0}
+.ptt-dst input:focus{border-color:var(--accent);box-shadow:0 0 0 3px rgba(var(--glow),.14)}
+/* 按住 PTT 时，整张发射卡片随拾音响度泛绿光（--lvl 由 JS 按 RMS 写入 0~1） */
+.ptt-card{--lvl:0;transition:border-color .1s linear,box-shadow .1s linear}
+/* 绿色光从卡片底部往上“涨”，高度=拾音大小，一眼能看出音量 */
+.ptt-card::after{content:"";position:absolute;left:0;right:0;bottom:0;height:calc(8% + var(--lvl) * 92%);
+  border-radius:inherit;pointer-events:none;opacity:0;
+  background:linear-gradient(0deg, rgba(34,197,94,.34), rgba(34,197,94,.14) 55%, rgba(34,197,94,0));
+  transition:height .1s linear,opacity .12s linear}
+.ptt-card.live{border-color:rgba(74,222,128,.55)}
+.ptt-card.live{
+  border-color:rgba(74,222,128,calc(.22 + var(--lvl) * .58));
+  box-shadow:0 0 14px rgba(34,197,94,.25), inset 0 0 0 1px rgba(74,222,128,.16), var(--shadow-sm);
+  box-shadow:0 0 calc(var(--lvl) * 26px) rgba(34,197,94,calc(var(--lvl) * .45)),
+    inset 0 0 calc(var(--lvl) * 90px) rgba(34,197,94,calc(var(--lvl) * .22)),
+    var(--shadow-sm);
+}
+.ptt-card.live::after{opacity:.9}
+/* 收听卡片同样随接收音量泛光（青色，和发射的绿色区分） */
+.audio-card{--lvl:0;transition:border-color .1s linear,box-shadow .1s linear}
+.audio-card::after{content:"";position:absolute;left:0;right:0;bottom:0;height:calc(8% + var(--lvl) * 92%);
+  border-radius:inherit;pointer-events:none;opacity:0;
+  background:linear-gradient(0deg, rgba(56,189,248,.32), rgba(56,189,248,.13) 55%, rgba(56,189,248,0));
+  transition:height .1s linear,opacity .12s linear}
+.audio-card.live{border-color:rgba(56,189,248,.5)}
+.audio-card.live{
+  border-color:rgba(56,189,248,calc(.22 + var(--lvl) * .55));
+  box-shadow:0 0 14px rgba(56,189,248,.22), inset 0 0 0 1px rgba(56,189,248,.14), var(--shadow-sm);
+  box-shadow:0 0 calc(var(--lvl) * 24px) rgba(56,189,248,calc(var(--lvl) * .42)),
+    inset 0 0 calc(var(--lvl) * 80px) rgba(56,189,248,calc(var(--lvl) * .20)),
+    var(--shadow-sm);
+}
+.audio-card.live::after{opacity:.9}
+.ptt-status{flex:1;display:flex;align-items:center;justify-content:center;min-height:0}
+/* 底部操作行：PTT 占卡片一半宽，右侧依次是组呼/私呼切换与目标 */
+.ptt-row{display:flex;align-items:center;gap:10px;flex-wrap:wrap;margin-top:auto}
+.ptt-row .ptt-btn{flex:0 0 calc(50% - 5px);min-width:0;width:auto}
+.ptt-row .ptt-mode{flex:none}
+.ptt-row .ptt-dst{flex:1 1 auto;min-width:0}
+/* 发射按钮：默认接近纯黑，按下变绿并带光晕 */
+.ptt-btn{min-width:132px;height:44px;padding:0 20px;border-radius:12px;justify-content:center;
+  font-weight:800;font-size:15px;letter-spacing:.5px;
+  background:linear-gradient(180deg,#151d2b,#0a0f18);border:1px solid rgba(148,163,184,.22);color:#cfd8e3;
+  box-shadow:0 4px 14px rgba(0,0,0,.35), inset 0 1px 0 rgba(255,255,255,.06);
+  user-select:none;-webkit-user-select:none;touch-action:none;
+  transition:transform .12s ease,box-shadow .18s ease,background .18s ease,border-color .18s ease,color .18s ease}
+.ptt-btn:hover{background:linear-gradient(180deg,#1d2839,#0c131f);border-color:rgba(148,163,184,.4);color:#eef4ff}
+.ptt-btn:active{transform:translateY(1px) scale(.995)}
+.ptt-btn:focus-visible{outline:none;box-shadow:0 0 0 3px rgba(var(--cyan-rgb),.35),0 4px 14px rgba(0,0,0,.35)}
+.ptt-btn.on,.ptt-btn.on:hover{background:linear-gradient(180deg,#26d16b,#15924a);border-color:rgba(74,222,128,.7);color:#042414;
+  box-shadow:0 0 0 4px rgba(34,197,94,.16),0 10px 26px rgba(21,128,61,.42), inset 0 1px 0 rgba(255,255,255,.28)}
+.ptt-btn.on:active{transform:translateY(0) scale(.99)}
+.ptt-mode{min-width:64px;justify-content:center}
+.ptt-mode.private{border-color:var(--red);color:var(--red);background:rgba(var(--danger-rgb),.08)}
+#dmrPttState,#dmrAudioNow{border:0;font:inherit;cursor:default;transition:background .18s,color .18s;
+  padding:3px 14px;font-size:18px;font-weight:800;letter-spacing:.4px;line-height:1.35;max-width:100%;white-space:nowrap}
+#dmrPttState .bdot,#dmrAudioNow .bdot{width:8px;height:8px}
+/* 收听卡片：接收中的呼号/ID 放大显示；空闲时与发射标签同字号 */
+#dmrAudioNow{font-size:21px;padding:3px 16px;overflow:hidden}
+#dmrAudioNow.off{font-size:18px}
+#dmrAudioCall{flex:none}
+#dmrAudioTarget{font-size:14px;flex:0 1 auto;min-width:0}
+/* 手机版：上下两张卡片，PTT 占满整行 */
+@media (max-width:600px){
+  .audio-grid{grid-template-columns:1fr;gap:10px}
+  .audio-card{min-height:124px}
+  #dmrAudioNow{font-size:20px}
+  #dmrAudioNow.off{font-size:19px}
+  #dmrAudioTarget{font-size:13px}
+  .ptt-row{gap:8px}
+  .ptt-row .ptt-btn{flex:0 0 calc(50% - 4px);height:48px}
+  #dmrPttState{font-size:19px}
+}
+
 /* ===== overlay ===== */
 .overlay{position:fixed;inset:0;background:var(--overlay);z-index:55;opacity:0;pointer-events:none;transition:.2s}
 .overlay.on{opacity:1;pointer-events:auto}
@@ -1710,6 +1839,41 @@ html[data-theme="dark"]{color-scheme:dark}
 
     <div style="height:14px"></div>
 
+    <div class="audio-grid">
+      <!-- 收听 -->
+      <div class="card audio-card idle" id="dmrAudioCard">
+        <div class="ac-head">
+          <div class="audio-title">收听</div>
+          <button class="badge off" id="dmrAudioBadge" type="button" title="点击恢复收听"><span class="bdot"></span><span id="dmrAudioState">未开启</span></button>
+        </div>
+        <div class="audio-status">
+          <span class="badge off" id="dmrAudioNow"><span class="bdot"></span><span id="dmrAudioCall">空闲中</span><span id="dmrAudioTarget"></span></span>
+        </div>
+        <div class="audio-controls">
+          <button class="btn primary sm" id="dmrAudioToggle" type="button">开启收听</button>
+          <button class="btn sm" id="dmrAudioSlotBtn" type="button" title="点击切换：自动 → 时隙1 → 时隙2">自动</button>
+        </div>
+      </div>
+      <!-- 发射 -->
+      <div class="card ptt-card" id="dmrPttCard">
+        <div class="ac-head">
+          <div class="audio-title">发射</div>
+        </div>
+        <!-- 发送状态：上下左右居中，作为卡片主视觉 -->
+        <div class="ptt-status">
+          <span class="badge off" id="dmrPttState"><span class="bdot"></span><span id="dmrPttStateText">组呼 · 目标 91</span></span>
+        </div>
+        <!-- 底部一行：PTT 占一半宽，右侧依次是组呼/私呼切换与目标 -->
+        <div class="ptt-row">
+          <button class="btn ptt-btn" id="dmrPttBtn" type="button" title="按住说话，松开结束（通联页可按空格键）">按住说话</button>
+          <button class="btn sm ptt-mode" id="dmrPttMode" type="button" title="点击切换：组呼 / 私呼">组呼</button>
+          <label class="ptt-dst"><span id="dmrPttDstLabel">目标 TG/ID</span>
+            <input id="dmrPttDst" type="number" inputmode="numeric" min="1" max="16777215" value="91">
+          </label>
+        </div>
+      </div>
+    </div>
+    <div style="height:14px"></div>
     <div class="card lh-card">
       <div style="display:flex;align-items:center;gap:8px;margin-bottom:10px">
         <span style="font-size:16px;font-weight:700">最近通联</span>
@@ -2932,6 +3096,7 @@ async function renderRadio(){
     ['热点板类型', (m.modemType ? esc(m.modemType) + (m.modemFirmware ? ' v' + esc(m.modemFirmware) : '') : '—')],
     ['MMDVM 固件', `<span id="radio-fw-ver">读取中…</span><button class="btn sm" id="radio-fw-btn" type="button" style="margin-left:10px">更新</button><span id="radio-fw-state" style="margin-left:8px;font-size:13px"></span>`],
     ['Dashboard 版本', `<span id="radio-ota-ver">${esc(dashVer())}</span><button class="btn sm" id="radio-ota-btn" type="button" style="margin-left:10px">更新</button><span id="radio-ota-state" style="margin-left:8px;font-size:13px"></span>`],
+    ['呼号库', `<span class="ids-cell"><span id="radio-ids-ver">读取中…</span><button class="btn sm" id="radio-ids-btn" type="button">更新</button><span id="radio-ids-state" style="font-size:13px"></span></span>`],
   ];
   $('#radio-table').innerHTML = rows.map(([k,v,cls])=>`<tr${cls?` class="${cls}"`:''}><td>${k}</td><td class="mono">${v}</td></tr>`).join('');
   const otaBtn = $('#radio-ota-btn');
@@ -2941,6 +3106,7 @@ async function renderRadio(){
   const fwBtn = $('#radio-fw-btn');
   if(fwBtn) fwBtn.addEventListener('click', openFwModal);
   fwInit();
+  radioIdsInit();
 }
 
 /* ---- 电台信息：仪表盘 OTA 状态与更新弹窗 ---- */
@@ -2980,6 +3146,61 @@ async function radioCheckOta(){
     st.textContent = '';
     b.classList.remove('primary');
   }
+}
+/* ---- 电台信息：呼号库版本显示与手动更新 ---- */
+let radioIdsPoll = null;
+function idsStamp(ts){
+  if(!ts) return '';
+  const d = new Date(ts * 1000);
+  if(isNaN(d.getTime())) return '';
+  const p = n => (n < 10 ? '0' : '') + n;
+  return `${p(d.getMonth()+1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}`;
+}
+function radioIdsRender(j){
+  const ver = $('#radio-ids-ver'), st = $('#radio-ids-state'), b = $('#radio-ids-btn');
+  if(!ver) return false;
+  if(!j || j.ok === false){ ver.textContent = '读取失败'; return false; }
+  const g = (j.global && j.global.exists) ? idsStamp(j.global.mtime) : '';
+  /* 中文库 = radiowo（地址）+ BG4ESI（46 开头呼号），显示两者中较新的时间 */
+  const cn = Math.max(
+    (j.radiowo && j.radiowo.exists) ? (j.radiowo.mtime || 0) : 0,
+    (j.bg4esi && j.bg4esi.exists) ? (j.bg4esi.mtime || 0) : 0);
+  /* 全球库与中文库分两行显示，窄屏不挤在一起 */
+  ver.innerHTML = '全球 ' + (g ? esc(g) : '<span style="color:var(--amber)">未下载</span>')
+    + '<br>中文 ' + (cn ? esc(idsStamp(cn)) : '<span style="color:var(--amber)">未下载</span>');
+  if(b) b.disabled = !!j.running;
+  if(st){
+    st.textContent = j.running ? '更新中…' : '';
+    st.style.color = j.running ? 'var(--amber)' : 'var(--muted)';
+  }
+  return !!j.running;
+}
+async function radioIdsLoad(){
+  if(radioIdsPoll){ clearTimeout(radioIdsPoll); radioIdsPoll = null; }
+  const running = radioIdsRender(await api('/api/ids'));
+  /* 更新期间每 5 秒刷新；离开电台信息页就停止轮询，下次进入重新读取 */
+  if(running && logOnPage()) radioIdsPoll = setTimeout(radioIdsLoad, 5000);
+}
+function radioIdsInit(){
+  const b = $('#radio-ids-btn');
+  if(b) b.addEventListener('click', async ()=>{
+    b.disabled = true;
+    const st = $('#radio-ids-state');
+    if(st){ st.textContent = '正在启动…'; st.style.color = 'var(--amber)'; }
+    try{
+      const r = await apiRequest('/api/ids', {
+        method:'POST', headers:{'Content-Type':'application/json'},
+        body: JSON.stringify({ act:'update' })
+      }, 20000);
+      const j = await r.json();
+      if(j && j.ok === false) throw new Error(j.error || '更新失败');
+      toast((j && j.message) || '已开始更新呼号库');
+    }catch(e){
+      toast('更新失败：' + ((e && e.message) || e), true);
+    }
+    radioIdsLoad();
+  });
+  radioIdsLoad();
 }
 function otaModalMsg(t, bad, notesHtml){
   const el = $('#ota-m-msg');
@@ -4326,9 +4547,12 @@ const RW_HELP = {
 const GW_HOST_PRESETS = [
   ['BrandMeister 4501', '4501.master.brandmeister.network'],
   ['BrandMeister 4602', '4602.master.brandmeister.network'],
-  ['CN8600', 'mastra.radiowo.com'],
-  ['CN8601', '8600.radiowo.com'],
-  ['CN8602', '8602.radiowo.com']
+  ['BrandMeister 2503', '2503.master.brandmeister.network'],
+  ['BrandMeister 2081', '2081.master.brandmeister.network'],
+  ['BrandMeister 2721', '2721.master.brandmeister.network'],
+  ['CDN8600', 'mastra.radiowo.com'],
+  ['CDN8601', '8600.radiowo.com'],
+  ['CDN8602', '8602.radiowo.com']
 ];
 async function loadGwDmrIds(name){
   gwDmrIds = [];
@@ -5495,6 +5719,8 @@ document.addEventListener('visibilitychange', ()=>{
 function renderLive(l){
   $('#slot-1').style.display = l.duplex ? '' : 'none';
   const slots = l.slots || {};
+  dmrLiveSlots = slots;
+  updateDmrAudioCall();
   /* 呼叫身份变化（新呼叫开始 / 呼叫结束）时立即刷新最近通联，
      不再等 15 秒定时器——连续通联时前后两笔切换不会漏掉 */
   for(const n of ['1','2']){
@@ -7071,11 +7297,571 @@ async function fwAction(){
 }
 
 
+/* ---------- DMR 实时语音（WebSocket + Web Audio） ---------- */
+let dmrAudioEnabled = false, dmrAudioWs = null, dmrAudioRetry = null, dmrAudioConnectTimer = null;
+let dmrAudioAwaitCall = false;   /* 手动切时隙后，丢弃旧时隙在途音频，直到收到新 call */
+let dmrAudioCtx = null, dmrAudioGain = null, dmrAudioComp = null, dmrAudioHp = null, dmrAudioLp = null, dmrAudioShelf = null, dmrAudioNext = 0;
+let dmrAudioCurrent = null, dmrLiveSlots = {}, dmrAudioSlot = 0;
+const dmrAudioSources = new Set();
+/* md380 固件解码输出电平很低（峰值约 -42dBFS），用 AGC 自动拉到合适响度 */
+const DMR_AUDIO_TARGET_PEAK = 0.715;   // 目标峰值（0.55 × 1.3，音量提高 30%）
+const DMR_AUDIO_MAX_GAIN = 30;        // 最大放大倍数，压低安静段/间隙的底噪
+let dmrAudioAgc = 1;
+const DMR_AUDIO_SLOT_LABELS = ['自动', '时隙1', '时隙2'];
+
+function dmrAudioSendSlot(){
+  if(dmrAudioWs && dmrAudioWs.readyState === WebSocket.OPEN){
+    try{ dmrAudioWs.send(JSON.stringify({ type:'slot', slot: dmrAudioSlot })); }catch(e){}
+  }
+}
+function dmrAudioSyncSlotBtn(){
+  const b = $('#dmrAudioSlotBtn');
+  if(b) b.textContent = DMR_AUDIO_SLOT_LABELS[dmrAudioSlot] || '自动';
+}
+
+function dmrAudioState(text, kind){
+  const badge = $('#dmrAudioBadge'), state = $('#dmrAudioState');
+  if(!badge || !state) return;
+  const cls = 'badge ' + (kind || 'off');
+  if(badge.className !== cls) badge.className = cls;
+  if(state.textContent !== text) state.textContent = text;
+  const card = $('#dmrAudioCard');
+  if(card) card.classList.toggle('resume-need', text === '点击页面继续收听');
+}
+function dmrAudioStopSources(){
+  for(const src of dmrAudioSources){
+    try{ src.stop(); }catch(e){}
+    try{ src.disconnect(); }catch(e){}
+  }
+  dmrAudioSources.clear();
+}
+function dmrAudioCardIdle(on){
+  const card = $('#dmrAudioCard');
+  if(!card) return;
+  card.classList.toggle('idle', !!on);
+  if(on){
+    $('#dmrAudioCall').textContent = '空闲中';
+    $('#dmrAudioTarget').textContent = '';
+    const now = $('#dmrAudioNow'); if(now) now.className = 'badge off';
+  }
+}
+function updateDmrAudioCall(){
+  const callEl = $('#dmrAudioCall'), targetEl = $('#dmrAudioTarget');
+  if(!callEl || !targetEl) return;
+  const c = dmrAudioCurrent;
+  /* 没有语音时保留上一次的呼号/ID/时隙，方便回看 */
+  if(!c) return;
+  dmrAudioCardIdle(false);
+  const s = dmrLiveSlots[String(c.slot)] || {};
+  const matched = String(s.id || '') === String(c.src);
+  const callsign = matched ? (s.callsign || '') : '';
+  const target = matched && s.target ? s.target : ('目标 ' + c.dst);
+  callEl.textContent = callsign || String(c.src);
+  targetEl.textContent = (callsign ? c.src + ' · ' : '') + '→ ' + target + ' · 时隙 ' + c.slot;
+  const now = $('#dmrAudioNow'); if(now) now.className = 'badge ok';
+}
+/* 接收音量灯效：把 0~1 的响度写到收听卡片的 CSS 变量上，整卡青色泛光 */
+let dmrAudioLvl = 0, dmrAudioMeterAt = 0, dmrAudioLiveTimer = 0;
+function dmrAudioMeter(v){
+  const card = $('#dmrAudioCard');
+  if(!card) return;
+  const now = (window.performance && performance.now) ? performance.now() : Date.now();
+  if(now - dmrAudioMeterAt >= 40){ // 25Hz 上限，减少整卡阴影重绘
+    dmrAudioMeterAt = now;
+    card.style.setProperty('--lvl', Math.max(0, Math.min(1, v)).toFixed(3));
+  }
+  card.classList.add('live');
+  /* 服务端按 100ms 攒批下发，静音 900ms 内没新帧才熄灭，避免闪烁 */
+  clearTimeout(dmrAudioLiveTimer);
+  dmrAudioLiveTimer = setTimeout(() => {
+    card.classList.remove('live');
+    card.style.setProperty('--lvl', '0');
+    dmrAudioLvl = 0;
+  }, 900);
+}
+function dmrAudioPlay(data){
+  if(!dmrAudioEnabled || !dmrAudioCtx || !dmrAudioGain || !data || data.byteLength < 2) return;  /* 手动切时隙后，旧时隙可能还有音频在途：丢弃到收到新时隙的 call 为止 */
+  if(dmrAudioAwaitCall) return;
+  /* 浏览器在刷新后可能挂起音频上下文：此时丢弃音频并提示，避免排出一堆不播放的块 */
+  if(dmrAudioCtx.state !== 'running'){
+    dmrAudioStopSources();
+    dmrAudioNext = 0;
+    dmrAudioState('点击页面继续收听', 'warn');
+    return;
+  }
+  const dv = new DataView(data), count = Math.floor(dv.byteLength / 2);
+  if(!count) return;
+  const buf = dmrAudioCtx.createBuffer(1, count, 8000);
+  const out = buf.getChannelData(0);
+  let pk = 0;
+  for(let i=0; i<count; i++){
+    const v = dv.getInt16(i * 2, true) / 32768;
+    out[i] = v;
+    const a = v < 0 ? -v : v;
+    if(a > pk) pk = a;
+  }
+  /* 用本段峰值驱动收听卡片灯效：-52dB 起亮，-12dB 满格，快升慢降 */
+  const pdb = 20 * Math.log10(pk + 1e-7);
+  let pinst = Math.max(0, Math.min(1, (pdb + 52) / 40));
+  pinst = Math.pow(pinst, 0.8);
+  dmrAudioLvl = pinst > dmrAudioLvl ? pinst : dmrAudioLvl * 0.85 + pinst * 0.15;
+  dmrAudioMeter(dmrAudioLvl);
+  /* AGC：按本段峰值平滑调整增益，安静说话也能听清，且不会因固定增益破音 */
+  if(pk > 0.0025 && dmrAudioGain){
+    const target = Math.min(DMR_AUDIO_MAX_GAIN, Math.max(1, DMR_AUDIO_TARGET_PEAK / pk));
+    dmrAudioAgc += (target - dmrAudioAgc) * (target < dmrAudioAgc ? .5 : .25);
+    dmrAudioGain.gain.setTargetAtTime(dmrAudioAgc, dmrAudioCtx.currentTime, .06);
+  }
+  const now = dmrAudioCtx.currentTime;
+  /* 服务端已按 DMRD 序号用静音补齐网络丢包，长期速率≈实时，只有到达抖动。
+     预缓冲 400ms 吸收抖动；一旦排空只补 200ms，避免每次欠载都停顿 300ms。 */
+  if(!dmrAudioNext || dmrAudioNext > now + 1.5){
+    if(dmrAudioNext > now + 1.5) dmrAudioStopSources();
+    dmrAudioNext = now + .4;
+  }else if(dmrAudioNext < now + .03){
+    dmrAudioNext = now + .2;
+  }
+  const src = dmrAudioCtx.createBufferSource();
+  src.buffer = buf;
+  /* 每段 2ms 淡入淡出，避免数据块边界产生咔哒声 */
+  const fade = dmrAudioCtx.createGain();
+  const t0 = dmrAudioNext, t1 = dmrAudioNext + buf.duration;
+  fade.gain.setValueAtTime(0, t0);
+  fade.gain.linearRampToValueAtTime(1, t0 + .002);
+  fade.gain.setValueAtTime(1, Math.max(t0 + .002, t1 - .002));
+  fade.gain.linearRampToValueAtTime(0, t1);
+  src.connect(fade);
+  fade.connect(dmrAudioHp || dmrAudioGain);
+  dmrAudioSources.add(src);
+  src.onended = ()=>{ dmrAudioSources.delete(src); try{ src.disconnect(); fade.disconnect(); }catch(e){} };
+  src.start(dmrAudioNext);
+  dmrAudioNext += buf.duration;
+  dmrAudioState('正在播放', 'ok');
+}
+function dmrAudioConnect(){
+  if(!liveCfg.enabled) return;
+  if(dmrAudioWs && (dmrAudioWs.readyState === WebSocket.OPEN || dmrAudioWs.readyState === WebSocket.CONNECTING)) return;
+  clearTimeout(dmrAudioRetry);
+  if(dmrAudioEnabled) dmrAudioState('连接中…', 'warn');
+  /* HTTPS 页面走同源 /ws（由 nginx 反代到本地 62040），避免混合内容与证书端口问题 */
+  const wsUrl = location.protocol === 'https:'
+    ? 'wss://' + location.host + '/ws'
+    : 'ws://' + location.hostname + ':62040';
+  let ws;
+  try{ ws = new WebSocket(wsUrl); }
+  catch(e){ if(dmrAudioEnabled) dmrAudioState('连接失败，正在重试', 'err'); dmrAudioRetry = setTimeout(dmrAudioConnect, 2000); return; }
+  dmrAudioWs = ws;
+  ws.binaryType = 'arraybuffer';
+  /* 连接卡住（长时间 CONNECTING）时主动关闭并重试，避免一直停在"连接中…" */
+  clearTimeout(dmrAudioConnectTimer);
+  dmrAudioConnectTimer = setTimeout(()=>{
+    if(ws === dmrAudioWs && ws.readyState !== WebSocket.OPEN){ try{ ws.close(); }catch(e){} }
+  }, 4000);
+  ws.onopen = ()=>{
+    clearTimeout(dmrAudioConnectTimer);
+    if(ws === dmrAudioWs){
+      if(dmrAudioEnabled) dmrAudioState('空闲中', 'ok');
+      dmrAudioSendSlot();
+    }
+  };
+  ws.onmessage = ev=>{
+    if(!dmrAudioEnabled || ws !== dmrAudioWs) return;
+    if(typeof ev.data === 'string'){
+      let m;
+      try{ m = JSON.parse(ev.data); }catch(e){ return; }
+      if(m.type === 'call'){
+        dmrAudioAwaitCall = false;
+        const changed = !dmrAudioCurrent || dmrAudioCurrent.stream !== Number(m.stream) || dmrAudioCurrent.src !== Number(m.src);
+        dmrAudioCurrent = { src:Number(m.src), dst:Number(m.dst), slot:Number(m.slot), stream:Number(m.stream) };
+        if(changed){ dmrAudioStopSources(); dmrAudioNext = 0; }
+        updateDmrAudioCall();
+        dmrAudioState('接收中', 'ok');
+      }else if(m.type === 'end'){
+        dmrAudioCurrent = null;
+        dmrAudioStopSources();
+        dmrAudioNext = 0;
+        updateDmrAudioCall();
+        dmrAudioState('空闲中', 'ok');
+      }
+      return;
+    }
+    dmrAudioPlay(ev.data);
+  };
+  ws.onerror = ()=>{ try{ ws.close(); }catch(e){} };
+  ws.onclose = ()=>{
+    clearTimeout(dmrAudioConnectTimer);
+    if(dmrAudioWs === ws) dmrAudioWs = null;
+    if(!liveCfg.enabled) return;
+    if(dmrAudioEnabled) dmrAudioState('连接断开，正在重试', 'err');
+    clearTimeout(dmrAudioRetry);
+    dmrAudioRetry = setTimeout(dmrAudioConnect, 2000);
+  };
+}
+function dmrAudioEnable(){
+  if(!liveCfg.enabled){ dmrAudioState('实时语音功能已关闭', 'warn'); return; }
+  const AC = window.AudioContext || window.webkitAudioContext;
+  if(!AC){ dmrAudioState('浏览器不支持 Web Audio', 'err'); return; }
+  if(!dmrAudioCtx){
+    dmrAudioCtx = new AC();
+    dmrAudioHp = dmrAudioCtx.createBiquadFilter();
+    dmrAudioHp.type = 'highpass';
+    dmrAudioHp.frequency.value = 180;   // 去掉低频隆隆声
+    dmrAudioHp.Q.value = 0.7;
+    dmrAudioLp = dmrAudioCtx.createBiquadFilter();
+    dmrAudioLp.type = 'lowpass';
+    dmrAudioLp.frequency.value = 3400;  // 语音带宽，切掉 AMBE 带外嘶声
+    dmrAudioLp.Q.value = 0.7;
+    dmrAudioShelf = dmrAudioCtx.createBiquadFilter();
+    dmrAudioShelf.type = 'highshelf';
+    dmrAudioShelf.frequency.value = 2900;  // -3dB：介于过尖与发闷之间
+    dmrAudioShelf.gain.value = -3;
+    dmrAudioGain = dmrAudioCtx.createGain();
+    dmrAudioComp = dmrAudioCtx.createDynamicsCompressor();
+    dmrAudioComp.threshold.value = -8;
+    dmrAudioComp.knee.value = 12;
+    dmrAudioComp.ratio.value = 6;
+    dmrAudioComp.attack.value = 0.003;
+    dmrAudioComp.release.value = 0.2;
+    dmrAudioAgc = 1;
+    dmrAudioGain.gain.value = 1;
+    dmrAudioHp.connect(dmrAudioLp);
+    dmrAudioLp.connect(dmrAudioShelf);
+    dmrAudioShelf.connect(dmrAudioGain);
+    dmrAudioGain.connect(dmrAudioComp);
+    dmrAudioComp.connect(dmrAudioCtx.destination);
+    /* 上下文被浏览器挂起/恢复时同步更新提示（刷新后、切后台再回来） */
+    dmrAudioCtx.onstatechange = ()=>{
+      if(!dmrAudioEnabled) return;
+      if(dmrAudioCtx.state === 'running'){
+        dmrAudioNext = 0;
+        dmrAudioState(dmrAudioCurrent ? '正在播放' : '空闲中', 'ok');
+      } else {
+        dmrAudioState('点击页面继续收听', 'warn');
+      }
+    };
+  }
+  dmrAudioEnabled = true;
+  dmrAudioAwaitCall = false;
+  try{ localStorage.setItem('dmrAudioOn', '1'); localStorage.setItem('dmrAudioSlot', String(dmrAudioSlot)); }catch(e){}
+  dmrAudioCtx.resume().catch(()=>{});
+  $('#dmrAudioToggle').textContent = '停止收听';
+  dmrAudioConnect();
+  /* 刷新后浏览器可能禁止自动播音，随便点一下页面就恢复 */
+  setTimeout(()=>{
+    if(dmrAudioEnabled && dmrAudioCtx && dmrAudioCtx.state !== 'running')
+      dmrAudioState('点击页面继续收听', 'warn');
+  }, 400);
+}
+/* 恢复被浏览器挂起的音频上下文（刷新后需要一次用户手势） */
+function dmrAudioResume(){
+  if(!dmrAudioEnabled) return;
+  dmrAudioConnect();
+  if(!dmrAudioCtx || dmrAudioCtx.state === 'running') return;
+  dmrAudioCtx.resume().then(()=>{
+    dmrAudioNext = 0;
+    if(dmrAudioEnabled) dmrAudioState(dmrAudioCurrent ? '正在播放' : '空闲中', 'ok');
+  }).catch(()=>{});
+}
+function dmrAudioDisable(){
+  dmrAudioEnabled = false;
+  dmrAudioAwaitCall = false;
+  try{ localStorage.removeItem('dmrAudioOn'); }catch(e){}
+  clearTimeout(dmrAudioRetry);
+  /* 不再断开 WebSocket：发射不依赖收听，保持连接可直接按住说话 */
+  dmrAudioStopSources();
+  dmrAudioNext = 0;
+  dmrAudioCurrent = null;
+  if(dmrAudioCtx) dmrAudioCtx.suspend().catch(()=>{});
+  $('#dmrAudioToggle').textContent = '开启收听';
+  dmrAudioCurrent = null;
+  dmrAudioCardIdle(true);
+  updateDmrAudioCall();
+  dmrAudioState('未开启', 'off');
+  dmrPttStop();
+  dmrPttClose();
+}
+
+/* ---------- DMR 发送（按住说话） ---------- */
+let dmrPttActive = false, dmrPttStream = null, dmrPttCtx = null, dmrPttNode = null, dmrPttSink = null;
+let dmrPttAcc = [], dmrPttPhase = 0, dmrPttPrivate = false, dmrPttStarting = false, dmrPttWantOn = false;
+let dmrPttLevel = 0, dmrPttSumSq = 0, dmrPttSumN = 0;
+
+function dmrPttState(text, kind){
+  const b = $('#dmrPttState'), t = $('#dmrPttStateText');
+  if(t) t.textContent = text;
+  if(b) b.className = 'badge ' + (kind || 'off');
+}
+/* 空闲时的居中状态：组呼/私呼 + 当前目标，和发送中一样能看到目标 */
+function dmrPttIdleText(){
+  const dst = (($('#dmrPttDst') || {}).value || '').trim();
+  return (dmrPttPrivate ? '私呼' : '组呼') + ' · 目标 ' + (dst || '—');
+}
+function dmrPttCtrl(obj){
+  if(dmrAudioWs && dmrAudioWs.readyState === WebSocket.OPEN){
+    try{ dmrAudioWs.send(JSON.stringify(obj)); }catch(e){}
+  }
+}
+/* 拾音灯效：把 0~1 的响度写到发射卡片的 CSS 变量上，整卡泛光 */
+let dmrPttMeterAt = 0;
+function dmrPttMeter(v){
+  const now = (window.performance && performance.now) ? performance.now() : Date.now();
+  if(v > 0 && now - dmrPttMeterAt < 40) return; // 25Hz 上限，减少整卡阴影重绘
+  dmrPttMeterAt = now;
+  const card = $('#dmrPttCard');
+  if(card) card.style.setProperty('--lvl', Math.max(0, Math.min(1, v)).toFixed(3));
+}
+/* 积累 160 个 8kHz 采样 = 320 字节，作为一帧发给服务端 */
+function dmrPttSample(v){
+  dmrPttAcc.push(v);
+  dmrPttSumSq += v * v; dmrPttSumN++;
+  if(dmrPttAcc.length < 160) return;
+  const buf = new ArrayBuffer(320), dv = new DataView(buf);
+  for(let i=0;i<160;i++){
+    let s = dmrPttAcc[i];
+    if(s > 1) s = 1; else if(s < -1) s = -1;
+    dv.setInt16(i * 2, s < 0 ? s * 0x8000 : s * 0x7FFF, true);
+  }
+  /* 用这一帧（20ms）的 RMS 驱动整卡播放灯效：-48dB 起亮，-8dB 满格，快升慢降 */
+  const rms = Math.sqrt(dmrPttSumSq / (dmrPttSumN || 1));
+  dmrPttSumSq = 0; dmrPttSumN = 0;
+  const db = 20 * Math.log10(rms + 1e-7);
+  let inst = Math.max(0, Math.min(1, (db + 48) / 40));
+  inst = Math.pow(inst, 0.8);
+  dmrPttLevel = inst > dmrPttLevel ? inst : dmrPttLevel * 0.85 + inst * 0.15;
+  dmrPttMeter(dmrPttLevel);
+  dmrPttAcc.length = 0;
+  if(dmrAudioWs && dmrAudioWs.readyState === WebSocket.OPEN){
+    try{ dmrAudioWs.send(buf); }catch(e){}
+  }
+}
+/* 任意采样率 → 8kHz 线性重采样（带跨块相位） */
+function dmrPttInline(inp, rate){
+  const step = rate / 8000;
+  let t = dmrPttPhase;
+  while(t < inp.length - 1){
+    const i = Math.floor(t), f = t - i;
+    dmrPttSample(inp[i] * (1 - f) + inp[i + 1] * f);
+    t += step;
+  }
+  dmrPttPhase = Math.max(0, t - inp.length);
+}
+/* 取麦克风：优先标准接口，非安全上下文下退回旧接口，不再提前以 HTTPS 为由拦截 */
+function dmrPttGetMedia(constraints){
+  if(navigator.mediaDevices && navigator.mediaDevices.getUserMedia)
+    return navigator.mediaDevices.getUserMedia(constraints);
+  const legacy = navigator.getUserMedia || navigator.webkitGetUserMedia || navigator.mozGetUserMedia || navigator.msGetUserMedia;
+  if(legacy)
+    return new Promise((res, rej)=>{ try{ legacy.call(navigator, constraints, res, rej); }catch(e){ rej(e); } });
+  return Promise.reject(new Error('mediaDevices unavailable'));
+}
+async function dmrPttOpen(){
+  if(dmrPttStream) return true;
+  try{
+    const stream = await dmrPttGetMedia({
+      audio:{ channelCount:1, echoCancellation:true, noiseSuppression:true, autoGainControl:true }
+    });
+    const AC = window.AudioContext || window.webkitAudioContext;
+    dmrPttCtx = new AC();
+    await dmrPttCtx.resume();
+    dmrPttStream = stream;
+    const src = dmrPttCtx.createMediaStreamSource(stream);
+    dmrPttNode = dmrPttCtx.createScriptProcessor(4096, 1, 1);
+    dmrPttNode.onaudioprocess = e=>{
+      if(!dmrPttActive) return;
+      dmrPttInline(e.inputBuffer.getChannelData(0), dmrPttCtx.sampleRate);
+    };
+    /* ScriptProcessor 需要接到 destination 才会运行，用 0 增益避免本地回声 */
+    dmrPttSink = dmrPttCtx.createGain();
+    dmrPttSink.gain.value = 0;
+    src.connect(dmrPttNode);
+    dmrPttNode.connect(dmrPttSink);
+    dmrPttSink.connect(dmrPttCtx.destination);
+    return true;
+  }catch(e){
+    const insecure = (typeof window.isSecureContext === 'boolean' && !window.isSecureContext);
+    dmrPttState(insecure ? '麦克风需用 https 打开本页' : '麦克风不可用', 'err');
+    dmrPttClose();
+    return false;
+  }
+}
+function dmrPttClose(){
+  try{ if(dmrPttNode) dmrPttNode.disconnect(); }catch(e){}
+  try{ if(dmrPttSink) dmrPttSink.disconnect(); }catch(e){}
+  try{ if(dmrPttStream) dmrPttStream.getTracks().forEach(t=>t.stop()); }catch(e){}
+  try{ if(dmrPttCtx) dmrPttCtx.close(); }catch(e){}
+  dmrPttStream = null; dmrPttNode = null; dmrPttSink = null; dmrPttCtx = null;
+  dmrPttLevel = 0; dmrPttSumSq = 0; dmrPttSumN = 0;
+  dmrPttMeter(0);
+  const card = $('#dmrPttCard');
+  if(card) card.classList.remove('live');
+}
+function dmrPttSyncMode(){
+  const b = $('#dmrPttMode'), l = $('#dmrPttDstLabel');
+  if(b){ b.textContent = dmrPttPrivate ? '私呼' : '组呼'; b.classList.toggle('private', dmrPttPrivate); }
+  if(l) l.textContent = dmrPttPrivate ? '目标 ID' : '目标 TG/ID';
+}
+async function dmrPttStart(){
+  if(dmrPttActive || dmrPttStarting) return;
+  dmrPttWantOn = true;
+  if(!liveCfg.enabled){ dmrPttState('实时语音功能已关闭', 'warn'); return; }
+  if(!dmrAudioWs || dmrAudioWs.readyState !== WebSocket.OPEN){
+    dmrAudioConnect();
+    dmrPttState('连接中，请稍后再按', 'warn');
+    return;
+  }
+  const dst = parseInt(($('#dmrPttDst') || {}).value || '0', 10);
+  if(!dst || dst < 1 || dst > 16777215){ dmrPttState('请填写目标 TG/ID', 'err'); return; }
+  dmrPttStarting = true;
+  try{
+    if(!(await dmrPttOpen())) return;
+    if(!dmrPttWantOn){ dmrPttClose(); return; }
+    dmrPttActive = true;
+    dmrPttAcc = [];
+    dmrPttPhase = 0;
+    dmrPttCtrl({ type:'ptt', on:true, slot: dmrAudioSlot || 1, dst: dst, call: dmrPttPrivate ? 'private' : 'group' });
+    const btn = $('#dmrPttBtn');
+    if(btn) btn.classList.add('on');
+    dmrPttLevel = 0; dmrPttSumSq = 0; dmrPttSumN = 0; dmrPttMeter(0);
+    const card = $('#dmrPttCard');
+    if(card) card.classList.add('live');
+    dmrPttState((dmrPttPrivate ? '私呼发送中' : '组呼发送中') + ' · ' + dst, 'ok');
+  }finally{
+    dmrPttStarting = false;
+  }
+}
+function dmrPttStop(){
+  dmrPttWantOn = false;
+  if(!dmrPttActive) return;
+  dmrPttActive = false;
+  dmrPttCtrl({ type:'ptt', on:false });
+  dmrPttAcc = [];
+  dmrPttPhase = 0;
+  const btn = $('#dmrPttBtn');
+  if(btn) btn.classList.remove('on');
+  dmrPttLevel = 0; dmrPttSumSq = 0; dmrPttSumN = 0; dmrPttMeter(0);
+  const card = $('#dmrPttCard');
+  if(card) card.classList.remove('live');
+  dmrPttState(dmrPttIdleText(), 'off');
+}
+function bindDmrPtt(){
+  const btn = $('#dmrPttBtn');
+  if(!btn) return;
+  try{ dmrPttPrivate = localStorage.getItem('dmrPttPrivate') === '1'; }catch(e){}
+  /* 自动记住上次的发送目标 */
+  const dstEl = $('#dmrPttDst');
+  if(dstEl){
+    try{ const sd = localStorage.getItem('dmrPttDst'); if(sd) dstEl.value = sd; }catch(e){}
+    dstEl.addEventListener('input', ()=>{
+      try{ localStorage.setItem('dmrPttDst', dstEl.value || ''); }catch(e){}
+      if(!dmrPttActive) dmrPttState(dmrPttIdleText(), 'off');
+    });
+  }
+  const modeBtn = $('#dmrPttMode');
+  if(modeBtn) modeBtn.addEventListener('click', ()=>{
+    if(dmrPttActive) return;
+    dmrPttPrivate = !dmrPttPrivate;
+    try{ localStorage.setItem('dmrPttPrivate', dmrPttPrivate ? '1' : '0'); }catch(e){}
+    dmrPttSyncMode();
+    dmrPttState(dmrPttIdleText(), 'off');
+  });
+  dmrPttSyncMode();
+  dmrPttState(dmrPttIdleText(), 'off');
+  btn.addEventListener('pointerdown', e=>{
+    e.preventDefault();
+    try{ btn.setPointerCapture(e.pointerId); }catch(err){}
+    dmrPttStart();
+  });
+  btn.addEventListener('pointerup', e=>{ e.preventDefault(); dmrPttStop(); try{ btn.blur(); }catch(err){} });
+  btn.addEventListener('pointercancel', ()=>dmrPttStop());
+  btn.addEventListener('lostpointercapture', ()=>dmrPttStop());
+  btn.addEventListener('contextmenu', e=>e.preventDefault());
+  window.addEventListener('blur', ()=>dmrPttStop());
+  /* 空格键按住说话：只在通联信息页生效；焦点在输入框/链接时不抢占（按钮上仍可用空格发射） */
+  const isTyping = t=>!!(t && (t.isContentEditable || /^(INPUT|TEXTAREA|SELECT|A)$/.test(t.tagName)));
+  document.addEventListener('keydown', e=>{
+    if(e.code !== 'Space' && e.key !== ' ') return;
+    const qso = $('#view-qso');
+    if(!qso || !qso.classList.contains('on')) return;
+    if(isTyping(e.target)) return;
+    /* 连按住时的重复事件也要拦掉默认行为，否则空格会滚动页面 */
+    e.preventDefault();
+    if(e.repeat) return;
+    dmrPttStart();
+  });
+  document.addEventListener('keyup', e=>{
+    if(e.code !== 'Space' && e.key !== ' ') return;
+    dmrPttStop();
+  });
+}
+
+function bindDmrAudio(){
+  $('#dmrAudioToggle').addEventListener('click', ()=>{ if(dmrAudioEnabled) dmrAudioDisable(); else dmrAudioEnable(); });
+  $('#dmrAudioBadge').addEventListener('click', dmrAudioResume);
+  /* 单按钮循环：自动 → 时隙1 → 时隙2 → 自动 */
+  $('#dmrAudioSlotBtn').addEventListener('click', ()=>{
+    dmrAudioSlot = (dmrAudioSlot + 1) % 3;
+    try{ localStorage.setItem('dmrAudioSlot', String(dmrAudioSlot)); }catch(e){}
+    dmrAudioSyncSlotBtn();
+    /* 本地立即切断旧时隙声音，不等服务端回包：已排期的缓冲可能有 1 秒多，不清理会拖尾 */
+    dmrAudioCurrent = null;
+    dmrAudioAwaitCall = true;
+    dmrAudioStopSources();
+    dmrAudioNext = 0;
+    dmrAudioState('空闲中', 'ok');
+    dmrAudioSendSlot();
+  });
+  /* 手机切到后台再回来时，音频上下文可能被挂起，恢复后继续播放 */
+  document.addEventListener('visibilitychange', ()=>{
+    if(!document.hidden && dmrAudioEnabled && dmrAudioCtx && dmrAudioCtx.state === 'suspended') dmrAudioCtx.resume().catch(()=>{});
+  });
+  /* 刷新后若音频被浏览器挂起，任一触摸/按键都恢复播放 */
+  /* 刷新后若音频被浏览器挂起，任一触摸/按键都恢复播放；徽标也可直接点 */
+  const resumeAudio = ()=>{ dmrAudioResume(); };
+  document.addEventListener('pointerdown', resumeAudio, true);
+  document.addEventListener('touchend', resumeAudio, true);
+  document.addEventListener('click', resumeAudio, true);
+  document.addEventListener('keydown', resumeAudio, true);
+
+  /* 记住收听状态：刷新页面、切到配置页后自动继续收听，只有手动点停止才关闭 */
+  let savedSlot = 0, savedOn = false;
+  try{
+    savedSlot = parseInt(localStorage.getItem('dmrAudioSlot') || '0', 10) || 0;
+    savedOn = localStorage.getItem('dmrAudioOn') === '1';
+  }catch(e){}
+  dmrAudioSlot = savedSlot % 3;
+  dmrAudioSyncSlotBtn();
+  if(savedOn){
+    /* 先确认实时语音功能开关：7628 默认关闭时不再自动续播 */
+    loadLiveCfg().then(()=>{
+      if(!savedOn || !liveCfg.enabled) return;
+      setTimeout(()=>{
+        if(dmrAudioEnabled) return;
+        dmrAudioEnable();
+        if(dmrAudioCtx && dmrAudioCtx.state !== 'running') dmrAudioState('点击页面继续收听', 'warn');
+      }, 150);
+    });
+  }else{
+    /* 发射不依赖收听：未开启收听时也先连上 WebSocket，随时可按住说话 */
+    dmrAudioConnect();
+  }
+  updateDmrAudioCall();
+}
+
+/* ---------- 实时语音功能开关 ---------- */
+/* x86 性能充足：实时语音常开，不提供 7628 的低功耗开关 */
+let liveCfg = { enabled:true, lowPower:false, loaded:true };
+async function loadLiveCfg(){ return liveCfg; }
+function applyLiveUi(){
+  const card = $('#dmrAudioCard');
+  if(card) card.style.display = '';
+}
 /* ---------- 启动 ---------- */
 bindCal();
 bindTg();
 bindOtaModal();
 bindFwModal();
+bindDmrAudio();
+bindDmrPtt();
 /* MMDVM 标识下方副标题：显示设备型号。
    型号开机后不变，首次从轻量接口 /api/system?static=1 读取后写入 localStorage，
    之后直接用缓存，不再轮询，节省设备端开销。 */

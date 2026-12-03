@@ -115,8 +115,11 @@ function body() {
 	BODY_CACHE = (type(v) == "object") ? v : null;
 	return BODY_CACHE;
 }
+/* 本次请求内的 ini 修改以行数组缓存在 INI_LINES，ini() 读到的是修改后的内容 */
+let INI_LINES = {};
 function ini(file) {
-	let data = FS.readfile(file);
+	/* 注意：这版 ucode 不做函数提升，ini() 不能调用后面定义的函数，只读 buffer 或磁盘 */
+	let data = (INI_LINES[file] != null) ? join("\n", INI_LINES[file]) : FS.readfile(file);
 	if (data == null) return {};
 	let res = {}, cur = null;
 	for (let line in split(data, "\n")) {
@@ -2836,50 +2839,96 @@ function cmdCalGet() {
 function setIni(file, key, val) {
 	sh("sed -i 's|^" + key + "=.*|" + key + "=" + val + "|' " + file);
 }
+/* 出厂版 ini 内容缓存：一次保存会调用几十次 setIniSec，避免反复读 flash */
+let ROM_INI = {};
+function romIni(rom) {
+	if (ROM_INI[rom] == null) ROM_INI[rom] = FS.readfile(rom) ?? "";
+	return ROM_INI[rom];
+}
+/* /etc 配置是否覆盖了出厂版的全部段：缺任何一段都视为残缺 */
+function iniCovers(rom, text) {
+	let want = iniText(romIni(rom)), have = iniText(text);
+	if (!length(want)) return true;
+	for (let k in want) if (have[k] == null) return false;
+	return true;
+}
+/* ini 基底：/etc/mmdvm 下的配置被清空或写成残件时（恢复出厂后第一次保存、
+   误覆盖等），直接在其上做段级写入只会生成一份缺段的坏配置，MMDVMHost 一启动就崩溃。
+   判定标准是「必需键齐全 + 段不短于出厂版」：任一不满足就整份用 /rom 出厂完整版恢复，
+   保证保存回去的始终是完整版。 */
+function iniBase(file) {
+	let data = FS.readfile(file);
+	let parts = split(file, "/");
+	let fn = parts[length(parts) - 1];
+	let rom = "/rom" + file;
+	if (data != null && !length(iniMissing(fn, data)) && iniCovers(rom, data)) return data;
+	let rd = romIni(rom);
+	if (length(rd) && !length(iniMissing(fn, rd))) return rd;
+	return data;
+}
+/* 一次请求内的 ini 以「行数组」形式缓存：保存一次要改几十个键，若每个键都
+   split 整份文件再重新拼接，单核 MT7628 上要 3~4 秒（前端会超时）。
+   这里只在首次读取时解析一次，之后原地改数组，请求结束由 flushIni() 统一落盘。 */
+function iniLines(file) {
+	if (INI_LINES[file] == null) {
+		let b = iniBase(file);
+		INI_LINES[file] = split(b ?? "", "\n");
+	}
+	return INI_LINES[file];
+}
+function iniTextNow(file) {
+	if (INI_LINES[file] != null) return join("\n", INI_LINES[file]);
+	let t = iniBase(file);
+	return (t == null) ? "" : t;
+}
+function iniCommit(file, lines) {
+	/* 只保证末尾有一个空行元素（join 后正好以单个换行结尾）；
+	   不要在每次写入时重建整个数组，文件长 150 行时这一步占了保存耗时的大头 */
+	if (!length(lines) || length(lines[length(lines) - 1])) push(lines, "");
+	INI_LINES[file] = lines;
+}
+function flushIni() {
+	for (let f in INI_LINES) {
+		let text = join("\n", INI_LINES[f]);
+		if (FS.readfile(f) != text) FS.writefile(f, text);
+	}
+}
 /* 段级写入：只改 [section] 内的 key；无该 key 则插在段内最后一个参数之后；段不存在时追加新段 */
 function setIniSec(file, section, key, val) {
-	let data = FS.readfile(file) ?? "";
-	let lines = split(data, "\n");
-	let cur = null, found = false, hasKey = false, lastKv = -1, idx = -1;
-	for (let line in lines) {
-		idx++;
-		let l = trim(line);
-		let isSec = (length(l) > 2 && substr(l, 0, 1) == "["
-			&& substr(l, length(l) - 1) == "]");
-		if (isSec) { cur = substr(l, 1, length(l) - 2); if (cur == section) found = true; continue; }
-		if (cur == section) {
-			let j = index(l, "=");
-			if (j > 0) { if (trim(substr(l, 0, j)) == key) hasKey = true; lastKv = idx; }
-		}
-	}
-	cur = null; idx = -1;
-	let txt = "";
-	for (let line in lines) {
-		idx++;
-		let l = trim(line);
-		let isSec = (length(l) > 2 && substr(l, 0, 1) == "["
-			&& substr(l, length(l) - 1) == "]");
-		if (isSec) {
+	let lines = iniLines(file);
+	let cur = null, secIdx = -1, keyIdx = -1, lastKv = -1;
+	for (let i = 0; i < length(lines); i++) {
+		let l = lines[i];
+		if (substr(l, 0, 1) == " " || substr(l, 0, 1) == "\t") l = trim(l);
+		if (length(l) > 2 && substr(l, 0, 1) == "[" && substr(l, length(l) - 1) == "]") {
 			cur = substr(l, 1, length(l) - 2);
-			txt += line + "\n";
-			if (cur == section && !hasKey && lastKv < 0) txt += key + "=" + val + "\n";
+			if (cur == section) secIdx = i;
 			continue;
 		}
-		if (cur == section && hasKey) {
-			let i = index(l, "=");
-			if (i > 0 && trim(substr(l, 0, i)) == key) { txt += key + "=" + val + "\n"; continue; }
+		if (cur == section && length(l)) {
+			let j = index(l, "=");
+			if (j > 0) { if (trim(substr(l, 0, j)) == key) keyIdx = i; lastKv = i; }
 		}
-		txt += line + "\n";
-		if (cur == section && !hasKey && idx == lastKv) txt += key + "=" + val + "\n";
 	}
-	if (!found) txt += "\n[" + section + "]\n" + key + "=" + val + "\n";
-	if (length(txt)) FS.writefile(file, txt);
+	if (secIdx < 0) {
+		push(lines, "", "[" + section + "]", key + "=" + val);
+		iniCommit(file, lines);
+		return;
+	}
+	if (keyIdx >= 0) { lines[keyIdx] = key + "=" + val; iniCommit(file, lines); return; }
+	/* 新键插在段内最后一个参数之后；段内没有参数则紧跟段头 */
+	let at = (lastKv > secIdx) ? lastKv + 1 : secIdx + 1;
+	let out = [];
+	for (let i = 0; i < length(lines); i++) {
+		if (i == at) push(out, key + "=" + val);
+		push(out, lines[i]);
+	}
+	if (at >= length(lines)) push(out, key + "=" + val);
+	iniCommit(file, out);
 }
 /* 段级删除：移除 [section] 内的 key；若段因此变空则连段头一并删除 */
 function delIniSec(file, section, key) {
-	let data = FS.readfile(file);
-	if (data == null) return;
-	let lines = split(data, "\n");
+	let lines = iniLines(file);
 	let remain = 0, c2 = null;
 	for (let line in lines) {
 		let l = trim(line);
@@ -2892,7 +2941,7 @@ function delIniSec(file, section, key) {
 			remain++;
 		}
 	}
-	let cur = null, txt = "";
+	let cur = null, out = [];
 	for (let line in lines) {
 		let l = trim(line);
 		let isSec = (length(l) > 2 && substr(l, 0, 1) == "["
@@ -2901,16 +2950,16 @@ function delIniSec(file, section, key) {
 			let sn = substr(l, 1, length(l) - 2);
 			cur = sn;
 			if (sn == section && remain == 0) continue;
-			txt += line + "\n"; continue;
+			push(out, line); continue;
 		}
 		if (cur == section) {
 			let i = index(l, "=");
 			if (i > 0 && trim(substr(l, 0, i)) == key) continue;
 			if (remain == 0 && !length(l)) continue;
 		}
-		txt += line + "\n";
+		push(out, line);
 	}
-	if (length(txt)) FS.writefile(file, txt);
+	iniCommit(file, out);
 }
 
 /* DMRGateway 各 [DMR Network N] 的 Id 只能取自基本信息里配置的 DMR ID（含 ESSID）；
@@ -2942,7 +2991,7 @@ const OTA_FAIL_CACHE = "/tmp/dashboard-ota-fail.json";
 const OTA_DEFAULT_SRC = "https://gitee.com/xyinmaster/dashboard-ota/raw/main/dashboard.json";
 /* 备用清单：Gitee 不可达时回退到 GitHub API */
 const OTA_DEFAULT_ALT = "https://api.github.com/repos/1083808255/dashboard-ota/contents/dashboard.json";
-const DASH_ENDPOINTS = ["auth","basic","calibration","configs","fw","lastheard","lhclear","live","log","luci","ota","page","ports","services","status","system","tg","xlxhosts"];
+const DASH_ENDPOINTS = ["auth","basic","calibration","configs","fw","ids","lastheard","lhclear","live","log","luci","ota","page","ports","services","status","system","tg","xlxhosts"];
 
 function otaConf() {
 	let d = FS.readfile(OTA_CONF);
@@ -4405,6 +4454,39 @@ function cmdWifiPost() {
 	fail("未知操作");
 }
 
+/* ---------- 呼号库：版本信息与手动更新（电台信息页） ---------- */
+function idsFileInfo(path) {
+	let st = FS.stat(path);
+	return (st == null) ? { exists: false, size: 0, mtime: 0 }
+		: { exists: true, size: st.size ?? 0, mtime: st.mtime ?? 0 };
+}
+/* 三个同步脚本用 mkdir 锁互斥，锁目录存在即表示正在下载/处理 */
+function idsRunning() {
+	return FS.stat("/tmp/mmdvm-ids-sync.lock.d") != null
+		|| FS.stat("/tmp/mmdvm_bg4esi.lock.d") != null
+		|| FS.stat("/tmp/mmdvm_radiowo.lock.d") != null;
+}
+function cmdIds() {
+	if (method == "POST") {
+		let d = body() ?? {};
+		if (sprintf("%s", d.act ?? "update") != "update") { fail("未知操作"); return; }
+		if (idsRunning()) { out({ ok: true, running: true, message: "呼号库正在更新，请稍候" }); return; }
+		/* 单核设备上并发下载会把 CPU 跑满，这里串行执行：两个中文库先更新
+		   （速度快，马上能看到结果），全球库最后更新（境外线路可能很慢）。 */
+		sh("( /usr/bin/mmdvm-bg4esi-sync; /usr/bin/mmdvm-radiowo-sync; /usr/bin/mmdvm-ids-sync ) >/dev/null 2>&1 &");
+		out({ ok: true, running: true, message: "已开始更新呼号库" });
+		return;
+	}
+	out({
+		ok: true,
+		running: idsRunning(),
+		global: idsFileInfo("/etc/mmdvm/dashboard_ids.cache"),
+		lite: idsFileInfo("/etc/mmdvm/DMRIds.lite"),
+		radiowo: idsFileInfo("/etc/mmdvm/radiowo_user.csv"),
+		bg4esi: idsFileInfo("/etc/mmdvm/bg4esi.csv"),
+	});
+}
+
 /* 部分只读操作历史上用 POST 传输参数（WiFi 扫描/状态），不应被写鉴权拦下。
    这里只放行明确无副作用的 act，其余 POST 一律要求已解锁。 */
 function readOnlyPost() {
@@ -4767,6 +4849,9 @@ if (name == "wifi") {
 		for (let l in split(txt, "\n")) if (length(trim(l))) push(lines, l);
 		out({ next: total, lines: lines });
 	}
+} else if (name == "ids") {
+	/* GET：呼号库文件时间与更新状态；POST：手动触发一次更新（写操作需登录） */
+	cmdIds();
 } else if (name == "page") {
 	/* 用 CGI 输出 HTML 并强制 no-store，彻底避免浏览器缓存旧版本界面 */
 	let html = FS.readfile("/www-dash/app.html");
@@ -4824,3 +4909,6 @@ if (name == "wifi") {
 } else {
 	fail("未知接口");
 }
+
+/* 所有 ini 改动到这里统一落盘（响应已输出，不阻塞浏览器） */
+flushIni();

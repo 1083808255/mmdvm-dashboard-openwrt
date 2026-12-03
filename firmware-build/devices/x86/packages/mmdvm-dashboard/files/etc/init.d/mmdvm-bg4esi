@@ -6,9 +6,10 @@ STOP=10
 start() {
 	# 已有文件就不重新下载，缺失时才联网
 	[ -s /etc/mmdvm/bg4esi.csv ] && return 0
-	# 排在 ids 之后 60 秒启动：iconv + awk 处理大 CSV 很慢，
-	# 与全球库下载同时跑会互相拖死。nice 19 让 MMDVMHost 优先。
-	( sleep 80; nice -n 19 /usr/bin/mmdvm-bg4esi-sync ) >/dev/null 2>&1 &
+	# 先等上游网络可用，再等 10 分钟；比 ids 晚 60 秒启动：iconv + awk 处理
+	# 16MB CSV 在单核上要 7 分钟以上，与全球库下载同时跑会互相拖死。
+	# 失败不重试，交给每日 cron；nice 19 让 MMDVMHost 优先。
+	( /usr/bin/mmdvm-net-wait && sleep 660 && nice -n 19 /usr/bin/mmdvm-bg4esi-sync ) >/dev/null 2>&1 &
 }
 
 boot() {

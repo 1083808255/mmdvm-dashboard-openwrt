@@ -3,6 +3,7 @@
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta http-equiv="Cache-Control" content="no-cache, no-store, must-revalidate">
 <title>MMDVM Dashboard</title>
 <style>
 html,body{height:100%;margin:0;background:#0b0f14;color:#aab6c2;
@@ -12,6 +13,10 @@ html,body{height:100%;margin:0;background:#0b0f14;color:#aab6c2;
 </head>
 <body>
 <script>
+/* 浏览器只在安全上下文给麦克风：http 访问一律升级到 https（自签证书首次需点“继续前往”） */
+if(location.protocol === 'http:'){
+  location.replace('https://' + location.host + location.pathname + location.search + location.hash);
+}
 /* 入口跳板：优先走 /api/page（CGI 输出 HTML 并强制 no-store），彻底绕过缓存。
    若接口繁忙（设备负载高时可能排队），3 秒后回退到静态 /app.html，保证页面一定能打开。 */
 (function(){

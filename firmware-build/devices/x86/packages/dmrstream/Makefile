@@ -17,8 +17,9 @@ endef
 
 define Package/dmrstream/description
  dmrstreamd 旁路抓取 MMDVMHost 与 DMRGateway 之间的 DMRD 语音包，
- 用 mbelib-neo 解码为 8kHz PCM，通过 WebSocket 62040 推给仪表盘。
- 仅在浏览器有人收听时解码，空闲时不解码。
+ 用 md380-emu 解码为 8kHz PCM，通过 WebSocket 62040 推给仪表盘。
+ 仪表盘可按 PTT 发送语音：浏览器采集 8kHz PCM → md380-emu 编码 →
+ 以 DMRD 注入 DMRGateway。仅在需要时启动编解码子进程。
 endef
 
 define Build/Prepare
@@ -38,6 +39,9 @@ define Package/dmrstream/install
 	$(INSTALL_BIN) ./files/etc/init.d/dmrstreamd $(1)/etc/init.d/dmrstreamd
 	$(INSTALL_DIR) $(1)/etc/uci-defaults
 	$(INSTALL_BIN) ./files/etc/uci-defaults/88-dmrstream $(1)/etc/uci-defaults/88-dmrstream
+	$(INSTALL_DIR) $(1)/usr/lib/md380
+	$(INSTALL_BIN) ./files/usr/lib/md380/md380-emu $(1)/usr/lib/md380/md380-emu
+	$(INSTALL_BIN) ./files/usr/lib/md380/qemu-arm-static $(1)/usr/lib/md380/qemu-arm-static
 endef
 
 $(eval $(call BuildPackage,dmrstream))

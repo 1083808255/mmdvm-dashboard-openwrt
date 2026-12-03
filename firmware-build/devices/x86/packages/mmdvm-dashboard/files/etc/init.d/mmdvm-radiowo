@@ -6,8 +6,9 @@ STOP=10
 start() {
 	# 已有文件就不重新下载，缺失时才联网
 	[ -s /etc/mmdvm/radiowo_user.csv ] && return 0
-	# 延迟 90 秒并与 ids / bg4esi 错开，避免三个下载同时抢 CPU
-	( sleep 90; nice -n 19 /usr/bin/mmdvm-radiowo-sync ) >/dev/null 2>&1 &
+	# 先等上游网络可用，再等 10 分钟；比 ids 晚 90 秒启动，避免三个下载
+	# 同时抢单核。失败不重试，交给每日 cron 更新。
+	( /usr/bin/mmdvm-net-wait && sleep 690 && nice -n 19 /usr/bin/mmdvm-radiowo-sync ) >/dev/null 2>&1 &
 }
 
 boot() {
