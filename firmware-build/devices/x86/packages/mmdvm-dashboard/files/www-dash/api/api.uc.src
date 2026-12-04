@@ -5,8 +5,8 @@ let FS = require("fs");
 const INI_DIR = "/etc/mmdvm/";
 /* 呼号/地址库路径需在使用它们的 lookupSig() 之前定义：ucode 函数捕获的是定义时可见的词法值 */
 const ID_CACHE = "/etc/mmdvm/dashboard_ids.cache";
-const RW_CSV   = "/etc/mmdvm/radiowo_user.csv";
-const BG_CSV   = "/etc/mmdvm/bg4esi.csv";
+/* GitHub 预合并中文库：46/86/454/455/100 合并后的 7 列 CSV（含地址） */
+const CN_CSV   = "/etc/mmdvm/ids-cn.csv";
 const STATE   = "/etc/mmdvm/dashboard.json";
 /* 实时语音功能开关：{"enabled":true|false}，缺失时按机型取默认值 */
 const LIVECFG = "/etc/mmdvm/livecfg.json";
@@ -292,8 +292,7 @@ const MEMO = "/tmp/dashboard_memo.json";
    追加写入，日常写 flash 次数很少。 */
 const LOOKUP_CACHE = "/root/dashboard_lookup.json";
 function lookupSig() {
-	return fileSig(INI_DIR + "DMRIds.dat") + "|" + fileSig(BG_CSV) + "|" +
-	       fileSig(RW_CSV) + "|" + fileSig(ID_CACHE);
+	return fileSig(INI_DIR + "DMRIds.dat") + "|" + fileSig(CN_CSV) + "|" + fileSig(ID_CACHE);
 }
 function lookupLoad() {
 	let sig = lookupSig(), c = null;
@@ -1303,7 +1302,7 @@ function resolveCalls(idlist) {
 	return res;
 }
 
-/* ---------- 中国呼号地址（radiowo 86 / BG4ESI 46，路径见文件顶部） ---------- */
+/* ---------- 中国呼号地址（GitHub 预合并中文库，路径见文件顶部） ---------- */
 function fmtAddr(state, city, remark) {
 	let a = trim(state ?? ""), b = trim(city ?? ""), c = trim(remark ?? "");
 	let s = a;
@@ -1395,18 +1394,11 @@ function csvLookup(csvPath, idlist, clist, stateCol, cityCol, remarkCol) {
 	sh("rm -f " + sq(ip) + " " + sq(cp));
 	return out;
 }
-/* radiowo 格式: ID,CALLSIGN,NAME,CITY,STATE,COUNTRY,REMARKS → STATE=5,CITY=4,REMARKS=7 */
-function rwLookup(idlist, clist) { return csvLookup(RW_CSV, idlist, clist, 5, 4, 7); }
-/* BG4ESI(stripped.csv) 格式: ID,CALLSIGN,FIRST_NAME,LAST_NAME,CITY,STATE,COUNTRY → STATE=6,CITY=5,无REMARKS */
-function bgLookup(idlist, clist) { return csvLookup(BG_CSV, idlist, clist, 6, 5, 0); }
+/* ids-cn.csv 格式: ID,CALLSIGN,FIRST_NAME,LAST_NAME,CITY,STATE,COUNTRY → STATE=6,CITY=5,无REMARKS */
+function cnLookup(idlist, clist) { return csvLookup(CN_CSV, idlist, clist, 6, 5, 0); }
 
-/* 46/86 开头的中国 DMR ID：46 用 BG4ESI，86 用 radiowo */
-function isCnId(id) {
-	let p = substr(id, 0, 2);
-	return (p == "46" || p == "86");
-}
-function is46Id(id) { return substr(id, 0, 2) == "46"; }
-function is86Id(id) { return substr(id, 0, 2) == "86"; }
+/* 中文库覆盖的 DMR ID 前缀：中国大陆 46/86，香港 454，澳门 455，台湾 100 */
+function isCnId(id) { return match(id, /^(46|86|454|455|100)/) != null; }
 
 /* ---------- 端点实现 ---------- */
 /* 自动探测：I2C 总线（/dev/i2c-N）与串口（/dev/ttyUSB* 等）
@@ -2138,8 +2130,7 @@ function lhRecTrim(st) {
 /* 历史缓存只按呼号库签名判断有效性；日志变化由 /api/live 增量入库后主动改写缓存，
    这样通话结束时前端的 ?fresh=1 直接命中缓存，不用再等一次 5~13 秒全量解析。 */
 function lhDbSig() {
-	return fileSig(INI_DIR + "DMRIds.dat") + "#" + fileSig(BG_CSV) + "#" +
-	       fileSig(RW_CSV) + "#" + fileSig(ID_CACHE);
+	return fileSig(INI_DIR + "DMRIds.dat") + "#" + fileSig(CN_CSV) + "#" + fileSig(ID_CACHE);
 }
 function lhSig(file) { return fileSig(file) + "#" + lhDbSig(); }
 /* 展示缓存签名：列表内容只取决于持久化状态（整份状态 + 未刷回增量），与日志大小无关。
@@ -2272,29 +2263,22 @@ function lhBuildBody(st, file, c2id) {
 		let extra = idFor(miss);
 		for (let c in extra) ids[c] = extra[c];
 	}
-	let ids46 = [], ids86 = [], otherIds = [];
+	let cnIds = [], otherIds = [];
 	for (let x in idlist) {
-		if (is46Id(x)) push(ids46, x);
-		else if (is86Id(x)) push(ids86, x);
+		if (isCnId(x)) push(cnIds, x);
 		else push(otherIds, x);
 	}
 	let id2call = resolveCalls(otherIds);
-	/* 46 开头用 BG4ESI，86 开头用 radiowo */
-	let bg = bgLookup(ids46, calls);
-	let rw = rwLookup(ids86, calls);
-	for (let k in bg.call) id2call[k] = bg.call[k];
-	for (let k in rw.call) id2call[k] = rw.call[k];
-	/* 地址合并：BG4ESI 优先（46），radiowo 次之（86），互不妨碍 */
+	/* 中文 ID 查 GitHub 预合并中文库（含 46/86/454/455/100），境外查全球缓存 */
+	let cn = cnLookup(cnIds, calls);
+	for (let k in cn.call) id2call[k] = cn.call[k];
 	let addrMap = {};
-	for (let k in bg.addrId) addrMap[k] = bg.addrId[k];
-	for (let k in rw.addrId) addrMap[k] = rw.addrId[k];
+	for (let k in cn.addrId) addrMap[k] = cn.addrId[k];
 	let addrCall = {};
-	for (let k in bg.addrCall) addrCall[k] = bg.addrCall[k];
-	for (let k in rw.addrCall) addrCall[k] = rw.addrCall[k];
+	for (let k in cn.addrCall) addrCall[k] = cn.addrCall[k];
 	/* 呼号→ID 合并（DMRIds.dat 查不到时用数据库反查） */
 	let call2id = {};
-	for (let k in bg.call2id) call2id[k] = bg.call2id[k];
-	for (let k in rw.call2id) call2id[k] = rw.call2id[k];
+	for (let k in cn.call2id) call2id[k] = cn.call2id[k];
 	let inf = (ini(INI_DIR + "MMDVM.ini")["Info"] ?? {});
 	let lg1 = localGps(file);
 	let myLat = lg1 ? +lg1.lat : +trim(inf.Latitude ?? ""), myLon = lg1 ? +lg1.lon : +trim(inf.Longitude ?? "");
@@ -2657,28 +2641,22 @@ function cmdLive() {
 		}
 	}
 	let ids = idFor(calls);
-	let ids46 = [], ids86 = [], otherIds = [];
+	let cnIds = [], otherIds = [];
 	for (let x in idlist) {
-		if (is46Id(x)) push(ids46, x);
-		else if (is86Id(x)) push(ids86, x);
+		if (isCnId(x)) push(cnIds, x);
 		else push(otherIds, x);
 	}
 	let id2call = resolveCalls(otherIds);
 	let allids = [];
 	for (let x in idlist) push(allids, x);
 	for (let c in ids) push(allids, ids[c]);
-	/* 46 开头用 BG4ESI，86 开头用 radiowo */
-	let bg = bgLookup(ids46, calls);
-	let rw = rwLookup(ids86, calls);
-	for (let k in bg.call) id2call[k] = bg.call[k];
-	for (let k in rw.call) id2call[k] = rw.call[k];
-	/* 地址合并：BG4ESI 优先（46），radiowo 次之（86），互不妨碍 */
+	/* 中文 ID 查 GitHub 预合并中文库（含 46/86/454/455/100），境外查全球缓存 */
+	let cn = cnLookup(cnIds, calls);
+	for (let k in cn.call) id2call[k] = cn.call[k];
 	let addrMap = {};
-	for (let k in bg.addrId) addrMap[k] = bg.addrId[k];
-	for (let k in rw.addrId) addrMap[k] = rw.addrId[k];
+	for (let k in cn.addrId) addrMap[k] = cn.addrId[k];
 	let addrCall = {};
-	for (let k in bg.addrCall) addrCall[k] = bg.addrCall[k];
-	for (let k in rw.addrCall) addrCall[k] = rw.addrCall[k];
+	for (let k in cn.addrCall) addrCall[k] = cn.addrCall[k];
 
 	for (let k in act) {
 		let p = act[k].p, ts = act[k].ts;
@@ -4455,14 +4433,18 @@ function cmdWifiPost() {
 }
 
 /* ---------- 呼号库：版本信息与手动更新（电台信息页） ---------- */
-function idsFileInfo(path) {
+function idsFileInfo(path, srcPath) {
 	let st = FS.stat(path);
-	return (st == null) ? { exists: false, size: 0, mtime: 0 }
+	let info = (st == null) ? { exists: false, size: 0, mtime: 0 }
 		: { exists: true, size: st.size ?? 0, mtime: st.mtime ?? 0 };
+	/* 同步脚本会把本次使用的源文件名写在 .src 里，界面用来显示数据版本 */
+	if (srcPath != null) info.src = trim(FS.readfile(srcPath) ?? "");
+	return info;
 }
 /* 三个同步脚本用 mkdir 锁互斥，锁目录存在即表示正在下载/处理 */
 function idsRunning() {
-	return FS.stat("/tmp/mmdvm-ids-sync.lock.d") != null
+	return FS.stat("/tmp/mmdvm-ids-github.lock.d") != null
+		|| FS.stat("/tmp/mmdvm-ids-sync.lock.d") != null
 		|| FS.stat("/tmp/mmdvm_bg4esi.lock.d") != null
 		|| FS.stat("/tmp/mmdvm_radiowo.lock.d") != null;
 }
@@ -4471,19 +4453,16 @@ function cmdIds() {
 		let d = body() ?? {};
 		if (sprintf("%s", d.act ?? "update") != "update") { fail("未知操作"); return; }
 		if (idsRunning()) { out({ ok: true, running: true, message: "呼号库正在更新，请稍候" }); return; }
-		/* 单核设备上并发下载会把 CPU 跑满，这里串行执行：两个中文库先更新
-		   （速度快，马上能看到结果），全球库最后更新（境外线路可能很慢）。 */
-		sh("( /usr/bin/mmdvm-bg4esi-sync; /usr/bin/mmdvm-radiowo-sync; /usr/bin/mmdvm-ids-sync ) >/dev/null 2>&1 &");
+		/* 预合并库由 GitHub 生成，设备只按清单增量下载，几秒即可完成 */
+		sh("( /usr/bin/mmdvm-ids-github-sync ) >/dev/null 2>&1 &");
 		out({ ok: true, running: true, message: "已开始更新呼号库" });
 		return;
 	}
 	out({
 		ok: true,
 		running: idsRunning(),
-		global: idsFileInfo("/etc/mmdvm/dashboard_ids.cache"),
-		lite: idsFileInfo("/etc/mmdvm/DMRIds.lite"),
-		radiowo: idsFileInfo("/etc/mmdvm/radiowo_user.csv"),
-		bg4esi: idsFileInfo("/etc/mmdvm/bg4esi.csv"),
+		global: idsFileInfo(ID_CACHE),
+		cn: idsFileInfo(CN_CSV),
 	});
 }
 

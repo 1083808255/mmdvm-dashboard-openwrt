@@ -45,6 +45,7 @@ define Package/mmdvm-dashboard/install
 	$(foreach e,$(DASH_ENDPOINTS),$(LN) api.uc $(1)/www-dash/api/$(e);)
 	$(INSTALL_DIR) $(1)/usr/bin
 	$(INSTALL_BIN) $(PKG_BUILD_DIR)/usr/bin/mmdvm-ids-sync $(1)/usr/bin/mmdvm-ids-sync
+	$(INSTALL_BIN) $(PKG_BUILD_DIR)/usr/bin/mmdvm-ids-github-sync $(1)/usr/bin/mmdvm-ids-github-sync
 	$(INSTALL_BIN) $(PKG_BUILD_DIR)/usr/bin/mmdvm-ids-lite $(1)/usr/bin/mmdvm-ids-lite
 	$(INSTALL_BIN) $(PKG_BUILD_DIR)/usr/bin/mmdvm-net-wait $(1)/usr/bin/mmdvm-net-wait
 	$(INSTALL_BIN) $(PKG_BUILD_DIR)/usr/bin/mmdvm-radiowo-sync $(1)/usr/bin/mmdvm-radiowo-sync

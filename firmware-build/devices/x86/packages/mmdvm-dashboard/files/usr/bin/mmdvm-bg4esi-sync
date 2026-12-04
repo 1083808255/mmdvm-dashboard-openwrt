@@ -1,9 +1,13 @@
 #!/bin/sh
-# 下载 BG4ESI/ytqkl 中文通讯录（gitee mmdvm-CNcontact），过滤 46 开头 ID，转 UTF-8
+# 中文通讯录同步：BH4GYL 导出的 DM9100 联系人库，托管在 gitee xyinmaster/mmdvm-openwrt-ota
+# 文件名形如 Contacts_HONGKAIDE_DM9100_By_BH4GYL_2026_09_26_110305.csv（日期时间固定位数，可直接按文件名排序取最新）
+# 每次先用仓库树接口列出所有候选文件，取文件名最大的一份；与上次记录相同则直接跳过，不重复下载
 set -e
-URL="https://gitee.com/ytqkl/mmdvm-CNcontact/raw/main/stripped.zip"
+API="https://gitee.com/api/v5/repos/xyinmaster/mmdvm-openwrt-ota/git/trees/main"
+RAW="https://gitee.com/xyinmaster/mmdvm-openwrt-ota/raw/main"
 OUT="/etc/mmdvm/bg4esi.csv"
 TS="/etc/mmdvm/bg4esi.ts"
+SRC="/etc/mmdvm/bg4esi.src"
 LOCK="/tmp/mmdvm_bg4esi.lock"
 TMP="$OUT.tmp.$$"
 
@@ -21,7 +25,6 @@ fail() {
 	exit 1
 }
 
-command -v unzip >/dev/null 2>&1 || fail "unzip not available"
 command -v iconv >/dev/null 2>&1 || fail "iconv not available"
 
 # 转换并校验通过后才替换旧文件；空间不足/下载失败时保留已有通讯录
@@ -30,24 +33,43 @@ if [ -n "$avail" ] && [ "$avail" -lt 8192 ]; then
 	fail "not enough space"
 fi
 
-ZIP="$TMPDIR/stripped.zip"
-wget -q -T 40 -O "$ZIP" "$URL" 2>/dev/null || fail "download failed"
+# 仓库树接口返回紧凑 JSON，直接抓出 path 字段里符合命名规则的 csv，取文件名最大的一份（即日期最新）
+latest=$(wget -q -T 30 -O - "$API" 2>/dev/null \
+	| grep -o '"path":"[^"]*"' \
+	| sed 's/^"path":"//; s/"$//' \
+	| awk '/^Contacts_HONGKAIDE_DM9100_By_BH4GYL_[0-9_]+\.csv$/ { print }' \
+	| sort | tail -n 1) || :
+[ -n "$latest" ] || fail "no contact csv found"
 
-# 只读取归档内指定成员，绝不把归档条目解压到磁盘（避免 zip-slip）。
-# 先列出成员名再做安全校验，最后用 unzip -p 指定成员输出。
-members=$(unzip -Z1 "$ZIP" 2>/dev/null || unzip -Z "$ZIP" 2>/dev/null || :)
-member=$(printf '%s\n' "$members" | awk '/(^|\/)stripped\.csv$/ { print; exit }')
-# 极简 unzip 不支持列成员选项时，退回归档根目录的常见成员名
-[ -n "$member" ] || member="stripped.csv"
-case "$member" in
-	/*|*..*) fail "unsafe archive member: $member" ;;
-esac
-unzip -p "$ZIP" "$member" > "$TMPDIR/raw.csv" 2>/dev/null || fail "unzip failed"
-[ -s "$TMPDIR/raw.csv" ] || fail "empty archive member"
+# 与上次同步的源文件一致且本地库存在：只刷新检查时间，不重新下载
+if [ -s "$OUT" ] && [ -r "$SRC" ] && [ "$(cat "$SRC" 2>/dev/null)" = "$latest" ]; then
+	date +%s > "$TS"
+	echo "done: unchanged ($latest)"
+	exit 0
+fi
 
-# stripped.csv 是 GB18030 编码，转 UTF-8 后只保留 46 开头的行
-iconv -f GB18030 -t UTF-8 "$TMPDIR/raw.csv" > "$TMPDIR/utf8.csv" 2>/dev/null || fail "iconv failed"
-awk -F, 'NR==1 || $1 ~ /^46/' "$TMPDIR/utf8.csv" > "$TMP" || fail "filter failed"
+wget -q -T 60 -O "$TMPDIR/src.csv" "$RAW/$latest" 2>/dev/null || fail "download failed"
+[ -s "$TMPDIR/src.csv" ] || fail "empty download"
+
+# 源文件是 GB18030（DM9100 导出），转 UTF-8 后按 10 列取需要的字段
+iconv -f GB18030 -t UTF-8 "$TMPDIR/src.csv" > "$TMPDIR/utf8.csv" 2>/dev/null || fail "iconv failed"
+
+# 源列：序号,别名,呼叫类型,对讲机ID,呼叫提示,呼号,城市,省份,国家,备注
+# 输出列：RADIO_ID,CALLSIGN,FIRST_NAME,LAST_NAME,CITY,STATE,COUNTRY（别名放 FIRST_NAME，城市为空时回退省份）
+awk -F, '
+NR == 1 { print "RADIO_ID,CALLSIGN,FIRST_NAME,LAST_NAME,CITY,STATE,COUNTRY"; next }
+{
+	id = $4; gsub(/[ \t\r]/, "", id);
+	if (id !~ /^46[0-9]+$/) next;
+	name = $2; cs = $6; city = $7; prov = $8; ctry = $9;
+	gsub(/^[ \t\r]+|[ \t\r]+$/, "", name);
+	gsub(/^[ \t\r]+|[ \t\r]+$/, "", cs);
+	gsub(/^[ \t\r]+|[ \t\r]+$/, "", city);
+	gsub(/^[ \t\r]+|[ \t\r]+$/, "", prov);
+	gsub(/^[ \t\r]+|[ \t\r]+$/, "", ctry);
+	if (city == "") city = prov;
+	print id "," cs "," name "," "" "," city "," prov "," ctry;
+}' "$TMPDIR/utf8.csv" > "$TMP" || fail "convert failed"
 [ -s "$TMP" ] || fail "convert failed"
 
 # 新库行数/体积明显低于旧库（不足 70%）时视为残缺数据，保留旧库
@@ -64,9 +86,12 @@ fi
 # 同目录临时文件 + mv 原子替换
 mv -f "$TMP" "$OUT" || fail "replace failed"
 
+# 记录本次使用的源文件名，界面据此显示数据版本
+printf '%s\n' "$latest" > "$SRC" || :
+
 # 更新时间戳
 date +%s > "$TS"
 
 LINES=$(wc -l < "$OUT")
-echo "done: $LINES lines"
+echo "done: $LINES lines ($latest)"
 exit 0

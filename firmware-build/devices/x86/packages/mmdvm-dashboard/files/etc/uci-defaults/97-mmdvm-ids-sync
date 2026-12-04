@@ -1,10 +1,5 @@
 #!/bin/sh
-# 安装每日 ID→呼号库同步任务：每天 03:37 下载 RadioID 完整用户库
-CRON=/etc/crontabs/root
-LINE='37 3 * * * /usr/bin/mmdvm-ids-sync'
-mkdir -p /etc/crontabs
-grep -qF "$LINE" "$CRON" 2>/dev/null || echo "$LINE" >> "$CRON"
-# 开机检查：文件缺失时才下载全球 ID 库
+# 开机后确保呼号库存在；已有文件则跳过。呼号库由 98-mmdvm-cn-sync 统一调度。
 [ -x /etc/init.d/mmdvm-ids ] && /etc/init.d/mmdvm-ids enable >/dev/null 2>&1
 [ -x /etc/init.d/mmdvm-ch341 ] && /etc/init.d/mmdvm-ch341 enable >/dev/null 2>&1
 /etc/init.d/cron restart >/dev/null 2>&1

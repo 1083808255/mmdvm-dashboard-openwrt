@@ -1,0 +1,96 @@
+#!/bin/sh
+# GitHub 预合并呼号库同步（x86）
+# 合并工作由 1083808255/dashboard-ota 的 Actions 每天完成，发布在 Release 固定
+# tag ids-latest。设备只需读清单 ids.json，按 sha256 判断哪些文件变化，
+# 下载后校验并原子替换，不再下载 17MB 原始库、也不再本地 awk 转换。
+#   ids-cn.csv            中文库 7 列（46/86/454/455/100，含地址）
+#   dashboard_ids.cache   全球 ID<TAB>呼号（4.6MB，供仪表盘查询）
+set -e
+BASE="https://github.com/1083808255/dashboard-ota/releases/download/ids-latest"
+MIRROR="https://ghproxy.net/"
+CN_OUT=/etc/mmdvm/ids-cn.csv
+CN_TS=/etc/mmdvm/ids-cn.ts
+GL_OUT=/etc/mmdvm/dashboard_ids.cache
+GL_TS=/etc/mmdvm/ids-world.ts
+JSON=/tmp/mmdvm_ids_manifest.$$
+LOCK=/tmp/mmdvm-ids-github.lock
+SRC="$BASE"
+
+# 原子锁：cron 与页面手动更新可能同时触发，只允许一个实例。
+# 进程被杀不会执行 trap，残留锁超过 10 分钟视为失效，清掉重试。
+if ! mkdir "$LOCK.d" 2>/dev/null; then
+	now=$(date +%s 2>/dev/null || echo 0)
+	held=$(date -r "$LOCK.d" +%s 2>/dev/null || echo 0)
+	[ "$held" -gt 0 ] && [ $((now - held)) -lt 600 ] && exit 0
+	rmdir "$LOCK.d" 2>/dev/null || exit 0
+	mkdir "$LOCK.d" 2>/dev/null || exit 0
+fi
+trap 'rm -f "$JSON"; rmdir "$LOCK.d" 2>/dev/null' EXIT HUP INT TERM
+
+fail() {
+	logger -t mmdvm-ids-github-sync "$*" 2>/dev/null || :
+	echo "$*" >&2
+	exit 1
+}
+
+# 失败也写时间戳，让调用方按 TTL 退避，避免每次请求都重试
+fetch() { /usr/bin/curl -fsSL --connect-timeout 15 --max-time 300 -o "$2" "$1" 2>/dev/null; }
+
+# 清单里每个资产各占一行，直接在行内定位 "字段": 后的值（不依赖 jq）
+val() {
+	awk -v k="$1" -v f="$2" '
+	{
+		if (index($0, "\"" k "\":") == 0) next
+		p = index($0, "\"" f "\":")
+		if (p == 0) next
+		s = substr($0, p + length("\"" f "\": "))
+		sub(/^"/, "", s)
+		sub(/[",].*$/, "", s)
+		print s
+		exit
+	}' "$JSON"
+}
+
+# 剩余空间：两个文件合计约 5.7MB，替换前保留一倍余量
+avail=$(df -k / 2>/dev/null | awk 'NR==2 {print $4}')
+if [ -n "$avail" ] && [ "$avail" -lt 14000 ]; then
+	fail "not enough space (${avail}KB)"
+fi
+
+# 先直连 GitHub，失败再走 ghproxy 镜像；后续下载沿用成功的源
+if ! fetch "$BASE/ids.json" "$JSON" || [ ! -s "$JSON" ]; then
+	SRC="$MIRROR$BASE"
+	fetch "$SRC/ids.json" "$JSON" && [ -s "$JSON" ] || fail "manifest download failed"
+fi
+
+sync_file() {  # 资产键 目标文件 时间戳文件
+	key=$1 out=$2 ts=$3
+	sha=$(val "$key" sha256)
+	lines=$(val "$key" lines)
+	file=$(val "$key" file)
+	[ -n "$sha" ] && [ -n "$lines" ] && [ -n "$file" ] || fail "manifest missing: $key"
+	if [ -s "$out" ] && [ "$(sha256sum "$out" | cut -d' ' -f1)" = "$sha" ]; then
+		return 0
+	fi
+	# 临时文件放同一目录，mv 才是同分区原子替换，浏览器不会读到半截库
+	tmp="$out.new.$$"
+	fetch "$SRC/$file" "$tmp" || { rm -f "$tmp"; fail "download failed: $file"; }
+	got=$(sha256sum "$tmp" 2>/dev/null | cut -d' ' -f1)
+	if [ "$got" != "$sha" ]; then
+		rm -f "$tmp"
+		fail "sha mismatch: $file"
+	fi
+	n=$(wc -l < "$tmp" 2>/dev/null || echo 0)
+	if [ "$n" -lt "$lines" ]; then
+		rm -f "$tmp"
+		fail "short file: $file ($n < $lines)"
+	fi
+	mv -f "$tmp" "$out" || { rm -f "$tmp"; fail "replace failed: $out"; }
+	date +%s > "$ts" 2>/dev/null || :
+	echo "updated: $out ($n lines)"
+}
+
+sync_file cn "$CN_OUT" "$CN_TS"
+sync_file cache "$GL_OUT" "$GL_TS"
+echo "done"
+exit 0

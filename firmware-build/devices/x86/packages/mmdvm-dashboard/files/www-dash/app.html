@@ -3170,10 +3170,8 @@ function radioIdsRender(j){
   if(!ver) return false;
   if(!j || j.ok === false){ ver.textContent = '读取失败'; return false; }
   const g = (j.global && j.global.exists) ? idsStamp(j.global.mtime) : '';
-  /* 中文库 = radiowo（地址）+ BG4ESI（46 开头呼号），显示两者中较新的时间 */
-  const cn = Math.max(
-    (j.radiowo && j.radiowo.exists) ? (j.radiowo.mtime || 0) : 0,
-    (j.bg4esi && j.bg4esi.exists) ? (j.bg4esi.mtime || 0) : 0);
+  /* 中文库 = GitHub 预合并的 ids-cn.csv（46/86/454/455/100，含地址） */
+  const cn = (j.cn && j.cn.exists) ? (j.cn.mtime || 0) : 0;
   /* 全球库与中文库分两行显示，窄屏不挤在一起 */
   ver.innerHTML = '全球 ' + (g ? esc(g) : '<span style="color:var(--amber)">未下载</span>')
     + '<br>中文 ' + (cn ? esc(idsStamp(cn)) : '<span style="color:var(--amber)">未下载</span>');
