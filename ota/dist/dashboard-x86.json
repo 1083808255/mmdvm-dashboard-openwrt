@@ -1,8 +1,28 @@
 {
-  "version": "V0.678",
-  "url": "https://gitee.com/xyinmaster/dashboard-ota/raw/main/dashboard-x86-V0.678.tar.gz",
-  "sha256": "aac8bbc98f00915927cb97b17a1fa47562a8b3d163d3be0e10602ead690ecf01",
-  "size": 158471,
-  "notes": "仪表盘更新 V0.678（x86）",
-  "endpoints": ["auth","basic","calibration","configs","fw","lastheard","lhclear","live","log","luci","ota","page","ports","services","status","system","tg","xlxhosts"]
+    "version":  "V0.685",
+    "url":  "https://gitee.com/xyinmaster/dashboard-ota/raw/main/dashboard-x86-V0.685.tar.gz",
+    "sha256":  "fe03e7afd149b7892553c6a1b5c50c42999403cbb6255abc2dd7f9fd6af089a5",
+    "size":  170158,
+    "notes":  "仪表盘更新 V0.685（x86）：呼号库改为中文库 ids-cn.csv + 全球库 ids-world.csv，境外呼号显示城市/省份/国家；单条查询缓存按库修改时间自动刷新，修正地址显示 None。",
+    "endpoints":  [
+                      "auth",
+                      "basic",
+                      "calibration",
+                      "configs",
+                      "fw",
+                      "ids",
+                      "lastheard",
+                      "lhclear",
+                      "live",
+                      "log",
+                      "luci",
+                      "ota",
+                      "page",
+                      "ports",
+                      "services",
+                      "status",
+                      "system",
+                      "tg",
+                      "xlxhosts"
+                  ]
 }
