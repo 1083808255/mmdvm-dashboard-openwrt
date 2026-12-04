@@ -1,5 +1,5 @@
 #!/bin/sh
-# 呼号库统一由 GitHub 预合并流水线提供：每天 02:50 同步 ids-cn.csv 与 dashboard_ids.cache。
+# 呼号库统一由 GitHub 预合并流水线提供：每天 02:50 同步 ids-cn.csv 与 ids-world.csv。
 # 旧的 bg4esi / radiowo / radioid 定时任务会重复下载，且写入 API 已不再读取的文件，一并清理。
 CRON=/etc/crontabs/root
 LINE='50 2 * * * /usr/bin/mmdvm-ids-github-sync >/dev/null 2>&1'

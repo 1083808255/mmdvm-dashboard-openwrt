@@ -3,6 +3,7 @@
 #   - 46/86 开头的中国用户全量
 #   - 最近日志和最近通联里出现过的 ID
 # 完整库展开约 58MB 堆内存，精简库约 3MB，硬件屏（Nextion/OLED）仍能显示呼号。
+WORLD=/etc/mmdvm/ids-world.csv
 CACHE=/etc/mmdvm/dashboard_ids.cache
 FULL=/etc/mmdvm/DMRIds.dat
 OUT=/etc/mmdvm/DMRIds.lite
@@ -12,10 +13,16 @@ TMP="/tmp/mmdvm_ids_lite.$$"
 IDS=/tmp/mmdvm_ids_seen.$$
 LOCK=/tmp/mmdvm-ids-lite.lock
 
-# 全量库优先用每日同步的 cache；刚刷机、同步还没跑完时退回镜像自带的
-# DMRIds.dat（3MB，仅用于生成 46/86 与近期 ID 的精简库），保证呼号不空窗。
-SRC="$CACHE"
-[ -s "$SRC" ] || SRC="$FULL"
+# 全量库优先用 GitHub 预合并的 ids-world.csv（7 列 CSV）；没有时退回旧 cache，
+# 再退回镜像自带的 DMRIds.dat，保证刚刷机、同步没跑完时呼号不空窗。
+CSV=0
+if [ -s "$WORLD" ]; then
+	SRC="$WORLD"; CSV=1
+elif [ -s "$CACHE" ]; then
+	SRC="$CACHE"
+else
+	SRC="$FULL"
+fi
 [ -s "$SRC" ] || exit 0
 
 # 原子锁：避免 ids-sync 与 cron 同时刷新精简库
@@ -38,8 +45,13 @@ sort -u "$IDS" -o "$IDS"
 # 注意：不能用 NR==FNR 区分两个文件——$IDS 为空时（刚刷机、尚无通联记录）
 # 第二个文件的记录也会满足 NR==FNR，导致整库被当成「已见过的 ID」全部跳过、
 # 一条都生成不出来。用 FILENAME 与第一个文件名比较才可靠。
-awk -F'\t' -v idf="$IDS" 'FILENAME==idf{ids[$1]=1;next} (($1 ~ /^(46|86)/) || ($1 in ids)) {print}' \
-	"$IDS" "$SRC" >> "$TMP" 2>/dev/null || :
+if [ "$CSV" -eq 1 ]; then
+	awk -F, -v idf="$IDS" 'FILENAME==idf{ids[$1]=1;next} (($1 ~ /^(46|86)/) || ($1 in ids)) {print $1 "\t" $2}' \
+		"$IDS" "$SRC" >> "$TMP" 2>/dev/null || :
+else
+	awk -F'\t' -v idf="$IDS" 'FILENAME==idf{ids[$1]=1;next} (($1 ~ /^(46|86)/) || ($1 in ids)) {print}' \
+		"$IDS" "$SRC" >> "$TMP" 2>/dev/null || :
+fi
 
 n=$(wc -l < "$TMP" 2>/dev/null || echo 0)
 if [ "$n" -gt 1000 ]; then

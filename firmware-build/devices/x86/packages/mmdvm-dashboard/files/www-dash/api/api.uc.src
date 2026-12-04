@@ -4,9 +4,10 @@ let FS = require("fs");
 
 const INI_DIR = "/etc/mmdvm/";
 /* 呼号/地址库路径需在使用它们的 lookupSig() 之前定义：ucode 函数捕获的是定义时可见的词法值 */
-const ID_CACHE = "/etc/mmdvm/dashboard_ids.cache";
 /* GitHub 预合并中文库：46/86/454/455/100 合并后的 7 列 CSV（含地址） */
 const CN_CSV   = "/etc/mmdvm/ids-cn.csv";
+/* GitHub 预合并全球库：7 列 CSV（含境外地址），替代旧的 ID<TAB>呼号 cache */
+const WORLD_CSV = "/etc/mmdvm/ids-world.csv";
 const STATE   = "/etc/mmdvm/dashboard.json";
 /* 实时语音功能开关：{"enabled":true|false}，缺失时按机型取默认值 */
 const LIVECFG = "/etc/mmdvm/livecfg.json";
@@ -292,7 +293,7 @@ const MEMO = "/tmp/dashboard_memo.json";
    追加写入，日常写 flash 次数很少。 */
 const LOOKUP_CACHE = "/root/dashboard_lookup.json";
 function lookupSig() {
-	return fileSig(INI_DIR + "DMRIds.dat") + "|" + fileSig(CN_CSV) + "|" + fileSig(ID_CACHE);
+	return fileSig(INI_DIR + "DMRIds.dat") + "|" + fileSig(CN_CSV) + "|" + fileSig(WORLD_CSV);
 }
 function lookupLoad() {
 	let sig = lookupSig(), c = null;
@@ -1147,10 +1148,9 @@ const IDNAME_CACHE = "/root/dashboard_idnames.json";
 function idFor(calls) {
 	let res = {};
 	if (!length(calls)) return res;
-	/* 呼号→ID 查精简库与 MMDVMHost 原库；4.65MB 完整库只在缓存签名里参与，
-	   用于库更新后让「未命中」项重新有机会解析，不再整库扫描 */
+	/* 呼号→ID 查精简库与 MMDVMHost 原库；全球 CSV 不是 ID<TAB>呼号格式，不参与反查 */
 	let files = [], sig = "v2";
-	for (let f in [INI_DIR + "DMRIds.dat", INI_DIR + "DMRIds.lite", ID_CACHE]) {
+	for (let f in [INI_DIR + "DMRIds.dat", INI_DIR + "DMRIds.lite"]) {
 		let st = FS.stat(f);
 		if (st == null) continue;
 		push(files, f);
@@ -1174,8 +1174,8 @@ function idFor(calls) {
 	}
 	let hadMiss = length(miss);
 	if (hadMiss) {
-		/* 先看反查缓存：resolveCalls() 解析「ID→呼号」时已把「呼号→ID」写进同一个缓存，
-		   境外呼号大多能在这里命中，不必再整库扫描 4.65MB 完整库（单核上要 11 秒） */
+		/* 先看反查缓存：查中文/全球 CSV 时已把「呼号→ID」写进同一个缓存，
+		   境外呼号大多能在这里命中，不必再整库扫描 */
 		let lc = lookupLoad(), still = [];
 		for (let cs in miss) {
 			let e = lc.m["C|" + cs];
@@ -1220,88 +1220,6 @@ function idFor(calls) {
 	}
 	return res;
 }
-/* 在「ID<TAB>呼号」且按 ID 升序的已打开文件里二分定位单个 ID，返回整行，找不到返回 null。
-   7628 单核整库 awk 扫描 4.65MB 要 11 秒；二分每轮只读 2KB、只解析一行判断方向，
-   窗口缩到 4KB 后再顺序扫完，单个 ID 约 10ms。 */
-function sortedByIdH(f, size, target) {
-	let want = +target, lo = 0, hi = size, hit = null;
-	while (hi - lo > 4096) {
-		let mid = int((lo + hi) / 2);
-		f.seek(mid);
-		let buf = f.read(2048) ?? "";
-		if (!length(buf)) break;
-		let skip = 0;
-		if (mid > 0) {
-			let nl = index(buf, "\n");
-			if (nl < 0) { lo = mid + length(buf); continue; }
-			skip = nl + 1;   /* 对齐到行首，丢掉从行中间开始的那半行 */
-		}
-		let S = mid + skip;
-		if (S >= hi) break;
-		let rest = substr(buf, skip), nl2 = index(rest, "\n");
-		if (nl2 < 0) { lo = S; continue; }
-		let line = substr(rest, 0, nl2), tab = index(line, "\t");
-		let nid = (tab >= 0) ? +(substr(line, 0, tab)) : 0;
-		if (nid == want) { hit = line; break; }
-		if (nid < want) lo = S + nl2 + 1;
-		else hi = S;
-	}
-	if (hit == null) {
-		f.seek(lo);
-		let want2 = hi - lo + 512;
-		let buf = f.read(want2) ?? "";
-		let skip = 0;
-		if (lo > 0) { let nl = index(buf, "\n"); if (nl >= 0) skip = nl + 1; }
-		let part = substr(buf, skip), arr = split(part, "\n"), n = length(arr);
-		/* 读满请求长度且末尾不是换行：最后一行可能被截断，丢弃（否则会拿半截 ID 比较） */
-		if (length(buf) == want2 && n && substr(part, length(part) - 1, 1) != "\n") n--;
-		for (let i = 0; i < n; i++) {
-			let tab = index(arr[i], "\t");
-			if (tab < 0) continue;
-			if (+(substr(arr[i], 0, tab)) == want) { hit = arr[i]; break; }
-		}
-	}
-	return hit;
-}
-/* ID→呼号：只读每日同步的文件（mmdvm-ids-sync 生成），运行时不再联网查询；
-   文件里没有的直接放弃，界面只显示 ID */
-function resolveCalls(idlist) {
-	let res = {}, c = lookupLoad(), miss = [];
-	if (!length(idlist)) return res;
-	for (let id in idlist) {
-		let e = c.m["R|" + id];
-		if (e != null) { if (length(e.call ?? "")) res[id] = e.call; }
-		else push(miss, id);
-	}
-	if (!length(miss)) return res;
-	/* 两个库都按 ID 升序，直接二分定位：全新境外 ID 由整库扫描 11 秒降到每个约 10ms。
-	   文件只打开一次，多个 ID 复用同一句柄。 */
-	let dbs = [];
-	for (let f in [INI_DIR + "DMRIds.lite", ID_CACHE]) {
-		let st = FS.stat(f);
-		if (st == null || !((+st.size) > 0)) continue;
-		let fh = FS.open(f, "r");
-		if (fh != null) push(dbs, { f: fh, size: +st.size });
-	}
-	for (let id in miss) {
-		for (let db in dbs) {
-			let line = sortedByIdH(db.f, db.size, id);
-			if (line == null) continue;
-			let p = split(line, "\t");
-			if (length(p) >= 2 && p[1] != "-" && length(p[1])) { res[id] = p[1]; break; }
-		}
-	}
-	for (let db in dbs) db.f.close();
-	let now = time();
-	for (let id in miss) {
-		c.m["R|" + id] = { t: now, call: res[id] ?? "" };
-		/* 顺带记下反查关系，idFor() 后续查「呼号→ID」时可直接命中，不必扫 4.65MB 库 */
-		if (length(res[id] ?? "")) c.m["C|" + res[id]] = { t: now, id: id };
-	}
-	lookupSave(c);
-	return res;
-}
-
 /* ---------- 中国呼号地址（GitHub 预合并中文库，路径见文件顶部） ---------- */
 function fmtAddr(state, city, remark) {
 	let a = trim(state ?? ""), b = trim(city ?? ""), c = trim(remark ?? "");
@@ -1317,22 +1235,24 @@ function csvLookup(csvPath, idlist, clist, stateCol, cityCol, remarkCol) {
 	if (!length(idlist) && !length(clist)) return out;
 	/* 先按单个键查持久缓存：同一批 ID/呼号反复出现时不再 awk 整份 CSV */
 	let c = lookupLoad(), mid = [], mc = [], e;
+	/* 库文件更新后旧地址可能已修正：缓存条目早于库 mtime 时按未命中重查一次 */
+	let fst = FS.stat(csvPath);
+	let fresh = (fst == null) ? 0 : (+fst.mtime);
 	for (let id in idlist) {
 		e = c.m["I|" + csvPath + "|" + id];
-		if (e != null) {
+		if (e != null && (+(e.t ?? 0) >= fresh)) {
 			if (length(e.call ?? "")) { out.call[id] = e.call; out.call2id[e.call] = id; }
 			if (length(e.addr ?? "")) out.addrId[id] = e.addr;
 		} else push(mid, id);
 	}
 	for (let call in clist) {
 		e = c.m["C|" + csvPath + "|" + call];
-		if (e != null) {
+		if (e != null && (+(e.t ?? 0) >= fresh)) {
 			if (length(e.id ?? "")) { out.call2id[call] = e.id; out.call[e.id] = call; }
 			if (length(e.addr ?? "")) out.addrCall[call] = e.addr;
 		} else push(mc, call);
 	}
 	if (!length(mid) && !length(mc)) return out;
-	let fst = FS.stat(csvPath);
 	if (fst == null || !(fst.size > 0)) return out;
 	let ip = tmpPath("csvids"), cp = tmpPath("csvcalls");
 	let files = "";
@@ -1394,8 +1314,10 @@ function csvLookup(csvPath, idlist, clist, stateCol, cityCol, remarkCol) {
 	sh("rm -f " + sq(ip) + " " + sq(cp));
 	return out;
 }
-/* ids-cn.csv 格式: ID,CALLSIGN,FIRST_NAME,LAST_NAME,CITY,STATE,COUNTRY → STATE=6,CITY=5,无REMARKS */
+/* ids-cn.csv / ids-world.csv 均为 7 列: ID,CALLSIGN,FIRST_NAME,LAST_NAME,CITY,STATE,COUNTRY
+   → STATE=6,CITY=5,无REMARKS */
 function cnLookup(idlist, clist) { return csvLookup(CN_CSV, idlist, clist, 6, 5, 0); }
+function worldLookup(idlist, clist) { return csvLookup(WORLD_CSV, idlist, clist, 6, 5, 0); }
 
 /* 中文库覆盖的 DMR ID 前缀：中国大陆 46/86，香港 454，澳门 455，台湾 100 */
 function isCnId(id) { return match(id, /^(46|86|454|455|100)/) != null; }
@@ -2130,7 +2052,7 @@ function lhRecTrim(st) {
 /* 历史缓存只按呼号库签名判断有效性；日志变化由 /api/live 增量入库后主动改写缓存，
    这样通话结束时前端的 ?fresh=1 直接命中缓存，不用再等一次 5~13 秒全量解析。 */
 function lhDbSig() {
-	return fileSig(INI_DIR + "DMRIds.dat") + "#" + fileSig(CN_CSV) + "#" + fileSig(ID_CACHE);
+	return fileSig(INI_DIR + "DMRIds.dat") + "#" + fileSig(CN_CSV) + "#" + fileSig(WORLD_CSV);
 }
 function lhSig(file) { return fileSig(file) + "#" + lhDbSig(); }
 /* 展示缓存签名：列表内容只取决于持久化状态（整份状态 + 未刷回增量），与日志大小无关。
@@ -2268,16 +2190,21 @@ function lhBuildBody(st, file, c2id) {
 		if (isCnId(x)) push(cnIds, x);
 		else push(otherIds, x);
 	}
-	let id2call = resolveCalls(otherIds);
-	/* 中文 ID 查 GitHub 预合并中文库（含 46/86/454/455/100），境外查全球缓存 */
+	/* 中文 ID 查中文库（46/86/454/455/100），境外查全球库；两者都是 7 列 CSV，带地址 */
 	let cn = cnLookup(cnIds, calls);
+	let world = worldLookup(otherIds, calls);
+	let id2call = {};
+	for (let k in world.call) id2call[k] = world.call[k];
 	for (let k in cn.call) id2call[k] = cn.call[k];
 	let addrMap = {};
+	for (let k in world.addrId) addrMap[k] = world.addrId[k];
 	for (let k in cn.addrId) addrMap[k] = cn.addrId[k];
 	let addrCall = {};
+	for (let k in world.addrCall) addrCall[k] = world.addrCall[k];
 	for (let k in cn.addrCall) addrCall[k] = cn.addrCall[k];
 	/* 呼号→ID 合并（DMRIds.dat 查不到时用数据库反查） */
 	let call2id = {};
+	for (let k in world.call2id) call2id[k] = world.call2id[k];
 	for (let k in cn.call2id) call2id[k] = cn.call2id[k];
 	let inf = (ini(INI_DIR + "MMDVM.ini")["Info"] ?? {});
 	let lg1 = localGps(file);
@@ -2646,16 +2573,20 @@ function cmdLive() {
 		if (isCnId(x)) push(cnIds, x);
 		else push(otherIds, x);
 	}
-	let id2call = resolveCalls(otherIds);
 	let allids = [];
 	for (let x in idlist) push(allids, x);
 	for (let c in ids) push(allids, ids[c]);
-	/* 中文 ID 查 GitHub 预合并中文库（含 46/86/454/455/100），境外查全球缓存 */
+	/* 中文 ID 查中文库（46/86/454/455/100），境外查全球库；两者都是 7 列 CSV，带地址 */
 	let cn = cnLookup(cnIds, calls);
+	let world = worldLookup(otherIds, calls);
+	let id2call = {};
+	for (let k in world.call) id2call[k] = world.call[k];
 	for (let k in cn.call) id2call[k] = cn.call[k];
 	let addrMap = {};
+	for (let k in world.addrId) addrMap[k] = world.addrId[k];
 	for (let k in cn.addrId) addrMap[k] = cn.addrId[k];
 	let addrCall = {};
+	for (let k in world.addrCall) addrCall[k] = world.addrCall[k];
 	for (let k in cn.addrCall) addrCall[k] = cn.addrCall[k];
 
 	for (let k in act) {
@@ -4461,7 +4392,7 @@ function cmdIds() {
 	out({
 		ok: true,
 		running: idsRunning(),
-		global: idsFileInfo(ID_CACHE),
+		global: idsFileInfo(WORLD_CSV),
 		cn: idsFileInfo(CN_CSV),
 	});
 }

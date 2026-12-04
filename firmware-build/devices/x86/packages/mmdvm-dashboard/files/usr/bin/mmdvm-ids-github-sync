@@ -3,14 +3,14 @@
 # 合并工作由 1083808255/dashboard-ota 的 Actions 每天完成，发布在 Release 固定
 # tag ids-latest。设备只需读清单 ids.json，按 sha256 判断哪些文件变化，
 # 下载后校验并原子替换，不再下载 17MB 原始库、也不再本地 awk 转换。
-#   ids-cn.csv            中文库 7 列（46/86/454/455/100，含地址）
-#   dashboard_ids.cache   全球 ID<TAB>呼号（4.6MB，供仪表盘查询）
+#   ids-cn.csv      中文库 7 列（46/86/454/455/100，含地址）
+#   ids-world.csv   全球库 7 列（含境外地址，仪表盘境外呼号与地址查询用）
 set -e
 BASE="https://github.com/1083808255/dashboard-ota/releases/download/ids-latest"
 MIRROR="https://ghproxy.net/"
 CN_OUT=/etc/mmdvm/ids-cn.csv
 CN_TS=/etc/mmdvm/ids-cn.ts
-GL_OUT=/etc/mmdvm/dashboard_ids.cache
+GL_OUT=/etc/mmdvm/ids-world.csv
 GL_TS=/etc/mmdvm/ids-world.ts
 JSON=/tmp/mmdvm_ids_manifest.$$
 LOCK=/tmp/mmdvm-ids-github.lock
@@ -34,7 +34,7 @@ fail() {
 }
 
 # 失败也写时间戳，让调用方按 TTL 退避，避免每次请求都重试
-fetch() { /usr/bin/curl -fsSL --connect-timeout 15 --max-time 300 -o "$2" "$1" 2>/dev/null; }
+fetch() { /usr/bin/curl -fsSL --connect-timeout 15 --max-time 600 -o "$2" "$1" 2>/dev/null; }
 
 # 清单里每个资产各占一行，直接在行内定位 "字段": 后的值（不依赖 jq）
 val() {
@@ -51,9 +51,9 @@ val() {
 	}' "$JSON"
 }
 
-# 剩余空间：两个文件合计约 5.7MB，替换前保留一倍余量
+# 剩余空间：两个文件合计约 18MB，替换时新旧文件并存，预留一倍余量
 avail=$(df -k / 2>/dev/null | awk 'NR==2 {print $4}')
-if [ -n "$avail" ] && [ "$avail" -lt 14000 ]; then
+if [ -n "$avail" ] && [ "$avail" -lt 36000 ]; then
 	fail "not enough space (${avail}KB)"
 fi
 
@@ -91,6 +91,6 @@ sync_file() {  # 资产键 目标文件 时间戳文件
 }
 
 sync_file cn "$CN_OUT" "$CN_TS"
-sync_file cache "$GL_OUT" "$GL_TS"
+sync_file world "$GL_OUT" "$GL_TS"
 echo "done"
 exit 0

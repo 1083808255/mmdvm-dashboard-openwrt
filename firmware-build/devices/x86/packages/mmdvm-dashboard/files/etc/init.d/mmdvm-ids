@@ -1,10 +1,10 @@
 #!/bin/sh /etc/rc.common
-# 开机后确保呼号库（中文库 + 全球缓存）存在；已有文件则跳过
+# 开机后确保呼号库（中文库 + 全球库）存在；已有文件则跳过
 START=96
 STOP=10
 
 start() {
-	[ -s /etc/mmdvm/ids-cn.csv ] && [ -s /etc/mmdvm/dashboard_ids.cache ] && return 0
+	[ -s /etc/mmdvm/ids-cn.csv ] && [ -s /etc/mmdvm/ids-world.csv ] && return 0
 	# 首次开机时 WiFi/DHCP 还没就绪，立即下载必然失败且不再重试：
 	# 先等上游网络可用，再等 10 分钟（避开 MMDVMHost 启动高峰）。
 	# 预合并库只按清单下载变化的文件，失败后交给每日 02:50 的 cron。
