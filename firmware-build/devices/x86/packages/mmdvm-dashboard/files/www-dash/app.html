@@ -1049,11 +1049,15 @@ th{font-size:12px}
   #view-system .stat .v{font-size:17px }
   #view-system .sys-meters{gap:14px }
   #view-system .sys-meter{min-width:96px }
-  /* 手机版：进入路由配置不换行、不压缩；空间不足时压缩其余按钮的字号与内边距 */
-  #view-system .sys-ops{flex-wrap:wrap ;gap:6px }
-  #view-system .sys-ops > .btn{flex:1 1 0 ;min-width:0 ;justify-content:center ;width:auto ;height:36px ;padding:0 8px ;font-size:12px }
-  #view-system #sys-luci{flex:0 0 auto ;white-space:nowrap }
-  #view-system #sys-lhclear{flex:1 1 100% ;order:3 }
+  /* 手机版系统操作按钮：第一行「清除缓存 + 修改密码」，第二行「路由配置 + 导出诊断 + 重启设备」，
+     用 6 列网格切分，按钮按格子自适应填满，不依赖内容宽度 */
+  #view-system .sys-ops{display:grid !important ;grid-template-columns:repeat(6,minmax(0,1fr)) ;gap:6px !important }
+  #view-system .sys-ops > .btn{min-width:0 ;width:100% ;justify-content:center ;height:36px ;padding:0 8px ;font-size:12px ;white-space:nowrap }
+  #view-system #sys-lhclear{grid-column:1/span 3 ;grid-row:1 }
+  #view-system #dashpass-open{grid-column:4/span 3 ;grid-row:1 }
+  #view-system #sys-luci{grid-column:1/span 2 ;grid-row:2 }
+  #view-system #sys-diag{grid-column:3/span 2 ;grid-row:2 }
+  #view-system #sys-reboot{grid-column:5/span 2 ;grid-row:2 }
 
   /* === 窄屏手机（≤600px）—— 系统信息堆叠 === */
   @media (max-width:600px){
@@ -1079,7 +1083,6 @@ th{font-size:12px}
     #view-system .stat .v{font-size:18px }
     #view-system .bar{height:5px ;margin-top:7px }
     #view-system .card > p{font-size:13px }
-    #view-system #sys-reboot{padding:11px ;font-size:15px }
   }
 
   /* === 基本信息：手机版 3 行完美对齐 === */
