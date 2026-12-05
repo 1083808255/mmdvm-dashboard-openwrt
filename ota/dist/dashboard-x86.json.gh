@@ -1,9 +1,9 @@
 {
-    "version":  "V0.687",
-    "url":  "https://ghproxy.net/https://raw.githubusercontent.com/1083808255/dashboard-ota/main/dashboard-x86-V0.687.tar.gz",
-    "sha256":  "d47c16738c0bdf6528344d33186e5abac0a34b0444e7476b5d5d819389ecb841",
-    "size":  170671,
-    "notes":  "修复实时通联显示迟缓/偶发不显示：x86 不再扫描旧 DMRIds.dat；中文呼号不再触发 16.9MB 全球库全表扫描，新呼号首帧延迟由 1-2 秒降到 0.1 秒级；最近通联去重前补齐 DMR ID，同一呼号不再重复显示。",
+    "version":  "V0.688",
+    "url":  "https://ghproxy.net/https://raw.githubusercontent.com/1083808255/dashboard-ota/main/dashboard-x86-V0.688.tar.gz",
+    "sha256":  "fb6c6afecbc5efe39580928f423257b3a3730a37d82c0ad3f20d3d92319fbec3",
+    "size":  171766,
+    "notes":  "仪表盘更新 V0.688（x86）",
     "endpoints":  [
                       "auth",
                       "basic",

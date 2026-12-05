@@ -1,9 +1,9 @@
 {
-    "version":  "V0.669",
-    "versionName":  "V0.669",
+    "version":  "V0.670",
+    "versionName":  "V0.670",
     "target":  "x86/64",
-    "url":  "https://gitee.com/xyinmaster/mmdvm-openwrt-ota/releases/download/fw-V0.669/openwrt-x86-64-generic-squashfs-combined-V0.669.img.gz",
-    "sha256":  "5ed5b91e888b976198beb29f5c15952790be752ab6223590d1de1cd6b455aeeb",
-    "size":  19919490,
-    "notes":  "x86/64 整机固件 V0.669：修复实时通联显示迟缓、偶发不显示——不再扫描旧 DMRIds.dat，中文呼号不再触发 16.9MB 全球库全表扫描，新呼号首帧由 1-2 秒降到 0.1 秒级；最近通联去重前补齐 DMR ID，同一呼号不再重复。内置仪表盘 V0.687。整机升级保留配置，呼号库在联网启动约 10 分钟后自动同步。"
+    "url":  "https://gitee.com/xyinmaster/mmdvm-openwrt-ota/releases/download/fw-V0.670/openwrt-x86-64-generic-squashfs-combined-V0.670.img.gz",
+    "sha256":  "707d79edd0840a7ddb3ed706b49b3ccc76c234ea301bd65ca26be281d5a08300",
+    "size":  19920376,
+    "notes":  "x86/64 整机固件 V0.670：修复实时通联偶发冻结不动（/api/live 30 秒内返回旧缓存）；通联页新增过渡动画——新通话上滑淡入、ID 补全呼号高亮、通话结束变暗、最近通联新记录插入动画，并支持系统“减少动态效果”。内置仪表盘 V0.688。整机升级保留配置。"
 }

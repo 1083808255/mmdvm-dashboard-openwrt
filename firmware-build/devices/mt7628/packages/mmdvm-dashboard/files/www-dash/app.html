@@ -1657,6 +1657,25 @@ html[data-theme="light"] .badge.warn{background:rgba(var(--warn-rgb),.16)}
 html[data-theme="light"] .badge.err{background:rgba(var(--danger-rgb),.14)}
 html[data-theme="light"] .switch input:checked+i{background:rgba(var(--glow),.3)}
 html[data-theme="dark"]{color-scheme:dark}
+
+/* ===== 实时通联 / 通联记录 过渡动画 ===== */
+@keyframes slotCallIn{from{opacity:0;transform:translateY(7px)}to{opacity:1;transform:none}}
+@keyframes callFilled{0%{color:var(--accent)}60%{color:var(--accent)}100%{color:var(--text)}}
+@keyframes lhRowIn{from{opacity:0;transform:translateY(-8px)}to{opacity:1;transform:none}}
+/* 高亮用 inset 阴影实现，不与 .lh-item 的背景渐变冲突 */
+@keyframes lhRowFlash{0%{box-shadow:inset 0 0 0 999px rgba(var(--glow),.18)}100%{box-shadow:inset 0 0 0 999px rgba(var(--glow),0)}}
+/* 通话结束后整块信息轻微变暗，新通话进来时平滑恢复 */
+.slot-info{transition:opacity .28s ease}
+.slot.ended .slot-info{opacity:.55}
+/* 新通话进入：上滑淡入；呼号由后台补上：短暂高亮 */
+#slot1-call.anim,#slot2-call.anim{animation:slotCallIn .3s ease}
+#slot1-call.filled,#slot2-call.filled{animation:callFilled .9s ease}
+/* 新记录插入：下滑淡入 + 高亮渐隐 */
+.lh-item.is-new{animation:lhRowIn .3s ease,lhRowFlash 1.2s ease}
+@media (prefers-reduced-motion:reduce){
+  .slot-info{transition:none}
+  #slot1-call.anim,#slot2-call.anim,#slot1-call.filled,#slot2-call.filled,.lh-item.is-new{animation:none}
+}
 </style>
 <script>
 /* 主题：在样式解析后、页面渲染前立即应用，避免刷新闪色。偏好仅存本地，全系机型通用 */
@@ -6315,6 +6334,8 @@ const addrIcon = `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" str
 /* ---- 通联信息 ---- */
 let liveTimer = null, liveStart = {}, idleTimer = null, idleDots = 0, liveIdle = {};
 let qsoTimer = null, lhSnapshot = '', qsoActive = false;
+/* 已渲染记录的签名集合：用于识别新增条目并播放插入动画 */
+let lhKeys = new Set();
 /* 最近通联节流：仅在通联结束/首次进入/超过 15s 时拉取 */
 let lhLastFetch = 0, lhDirty = true, prevActive = false;
 /* lhForce：后端 7628 解析一次要 8~13 秒，平时允许复用旧缓存；
@@ -6322,6 +6343,8 @@ let lhLastFetch = 0, lhDirty = true, prevActive = false;
 let lhForce = false, lhInFlight = false, lhQueued = false;
 /* 槽位差分渲染缓存：内容未变时不重写 DOM */
 const slotPrev = {};
+/* 槽位当前已显示的呼号/ID：用于判断「新通话进入」还是「呼号补全」以触发对应动画 */
+const slotShown = {};
 /* 每个时隙当前呼叫的身份（呼号/目标/是否结束），用于在“上一笔↔下一笔”切换时立即刷新最近通联 */
 const liveCallKey = {};
 function stopQsoTick(){ if(qsoTimer){ clearTimeout(qsoTimer); qsoTimer=null; } }
@@ -6451,6 +6474,8 @@ function renderSlot(n, s, mode){
   }
   slotPrev[n] = key;
   $('#slot-'+n).classList.toggle('idle', !active);
+  /* 已结束的通话信息区轻微变暗，与新通话形成视觉区分 */
+  $('#slot-'+n).classList.toggle('ended', !!(active && s.ended));
   const badge = $('#slot'+n+'-badge'), dir = $('#slot'+n+'-dir');
   $('#slot'+n+'-metrics').style.display = active ? '' : 'none';
   if(active){
@@ -6463,7 +6488,19 @@ function renderSlot(n, s, mode){
       dir.textContent = s.state==='TX' ? '发射 TX' : '接收 RX';
     }
     $('#slot'+n+'-flag').innerHTML = flagForCallsign(s.callsign, s.id);
-    $('#slot'+n+'-call').textContent = s.callsign || s.id || '—';
+    const callEl = $('#slot'+n+'-call');
+    const shown = slotShown[n] || {};
+    const newCall = (s.callsign || '') , newId = (s.id || '');
+    callEl.textContent = s.callsign || s.id || '—';
+    /* 过渡动画：新通话进入上滑淡入；呼号由后台补上（此前只显示 ID）时短暂高亮 */
+    callEl.classList.remove('anim', 'filled');
+    if(shown.call !== newCall || shown.id !== newId){
+      void callEl.offsetWidth; /* 强制重排，确保同一元素可重复触发动画 */
+      if(!shown.call && !shown.id) callEl.classList.add('anim');      /* 从待机进入 */
+      else if(!shown.call && newCall) callEl.classList.add('filled'); /* ID → 呼号补全 */
+      else callEl.classList.add('anim');                              /* 换了一笔通话 */
+    }
+    slotShown[n] = { call: newCall, id: newId };
     $('#slot'+n+'-id').textContent = s.callsign ? (s.id || '') : '';
     const addr = s.addr || (s.callsign ? countryForCallsign(s.callsign) : '');
     $('#slot'+n+'-addr').innerHTML = (addr && addr !== '未知') ? addrIcon + esc(addr) : '';
@@ -6501,6 +6538,7 @@ function renderSlot(n, s, mode){
     badge.className = 'badge off'; dir.textContent = '待机';
     $('#slot'+n+'-call').textContent = '等待通联';
     $('#slot'+n+'-id').textContent = '';
+    delete slotShown[n];   /* 回到待机后下一次通话重新播放进入动画 */
     $('#slot'+n+'-addr').innerHTML = '';
     $('#slot'+n+'-target').textContent = '';
     $('#slot'+n+'-geo').textContent = '—';
@@ -6555,7 +6593,10 @@ async function renderLastheardLog(force){
     const geoBtn = g
       ? `<button class="lh-geo" data-lat="${(+g.lat).toFixed(6)}" data-lon="${(+g.lon).toFixed(6)}" data-addr="${esc(g.addr||'')}" data-dist="${esc(g.dist==null?'':g.dist)}" data-base="${esc(g.base||'')}" title="查看 GPS 定位">${pin}</button>`
       : '';
-    return `<div class="lh-item${isTx?' tx':''}">
+    /* 新增记录做插入动画：仅当此前已有列表时播放，避免首次加载整屏乱动 */
+    const rk = [r.ts||'', call, id, r.target||'', r.dur||0].join('\u0001');
+    const isNew = lhKeys.size > 0 && !lhKeys.has(rk);
+    return `<div class="lh-item${isTx?' tx':''}${isNew?' is-new':''}">
       <div class="lh-flag">${flagForCallsign(call, id)}</div>
       <div class="lh-mode-badge">${esc(r.mode||'')}</div>
       <div class="lh-main">
@@ -6576,6 +6617,8 @@ async function renderLastheardLog(force){
       </div>
     </div>`;
   }).join('');
+  /* 更新记录签名集合：下一帧据此判断哪些是新增条目（用于插入动画） */
+  lhKeys = new Set(list.map(r=>[r.ts||'', r.callsign||'', r.id||'', r.target||'', r.dur||0].join('\u0001')));
   /* 溢出检测：地址超出可视宽度时，自动向左滚动 */
   requestAnimationFrame(()=>requestAnimationFrame(()=>{
     for(const el of box.querySelectorAll('.lh-addr')){
@@ -7748,7 +7791,7 @@ async function renderSystem(){
       const j = await apiFetch('/api/lhclear', { method:'POST' }, 8000);
       if(j && j.ok){
         /* 已持久化的记录被清空，本地快照同步失效，回到通联页会重新拉取 */
-        lhSnapshot = ''; lhLastFetch = 0; lhDirty = true;
+        lhSnapshot = ''; lhLastFetch = 0; lhDirty = true; lhKeys = new Set();
         toast('MMDVM 缓存已清除');
       }else toast((j && j.error) || '清除失败', true);
     }catch(e){ toast('清除失败：' + (e.message || e), true); }
@@ -7900,17 +7943,21 @@ function fwStartPoll(){
   stopFwPoll();
   const seq = fwPollSeq;
   const canPoll = ()=> seq === fwPollSeq && !!$('#fwModal') && $('#fwModal').classList.contains('show');
+  /* 单次请求失败（设备忙、瞬时超时）不能让整条轮询链断掉：
+     以前 catch 里直接置空 timer，进度条会永久停在最后一次成功的百分比，
+     而设备其实早已下载完成。连续失败 15 次（约 30 秒）才放弃并提示刷新 */
+  let fails = 0;
   /* chained setTimeout：只有上一次请求结束（含异常）才排下一次，天然单飞 */
   const tick = async ()=>{
     fwPollTimer = null;
     if(fwPollBusy || !canPoll()) return;
     fwPollBusy = true;
-    let keep = false;
+    let keep = false, bad = false;
     try{
       const st = await api('/api/fw?act=status');
       if(!canPoll()) return;
-      if(!st || st.ok === false){ fwPollTimer = null; return; }
-      if(st.phase === 'downloading'){
+      if(!st || st.ok === false){ bad = true; }
+      else if(st.phase === 'downloading'){
         keep = true;
         const pct = st.total ? Math.round(st.got * 100 / st.total) : 0;
         fwBarShow(pct);
@@ -7927,10 +7974,19 @@ function fwStartPoll(){
         fwPollTimer = null;
         if(st.phase === 'installing') fwMsg('正在写入固件并重启，请稍候…');
       }
-    }catch(e){ fwPollTimer = null; }
+    }catch(e){ bad = true; }
     finally{
       fwPollBusy = false;
-      if(keep && canPoll() && !fwPollTimer) fwPollTimer = setTimeout(tick, 1000);
+      if(bad){
+        fails++;
+        if(fails > 15){
+          fwMsg('获取升级状态失败，请刷新页面查看进度。', true);
+          fwPollTimer = null;
+          return;
+        }
+        keep = true;
+      }else fails = 0;
+      if(keep && canPoll() && !fwPollTimer) fwPollTimer = setTimeout(tick, bad ? 2000 : 1000);
     }
   };
   tick();

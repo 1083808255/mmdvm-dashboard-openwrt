@@ -2706,8 +2706,8 @@ function cmdLive() {
 	if (lhIng != null && length(lhIng.mres.fresh)) {
 		let ctx = { id2call: id2call, ids: ids, call2id: {}, addrMap: addrMap, addrCall: addrCall,
 			gpsBase: lg2 ? "radio" : "config", hasMe: hasMe, myLat: myLat, myLon: myLon };
-		for (let k in bg.call2id) ctx.call2id[k] = bg.call2id[k];
-		for (let k in rw.call2id) ctx.call2id[k] = rw.call2id[k];
+		for (let k in world.call2id) ctx.call2id[k] = world.call2id[k];
+		for (let k in cn.call2id) ctx.call2id[k] = cn.call2id[k];
 		let rows = [];
 		for (let r in lhIng.mres.fresh) push(rows, lhRowOf(r, ctx));
 		/* 展示缓存为空（重启后 /tmp 清空）时不能拿这一两条新记录覆盖：

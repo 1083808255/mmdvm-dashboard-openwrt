@@ -1588,8 +1588,11 @@ function cnJobKick(ids, calls) {
 		} else return;
 	}
 	/* 后台补查要 awk 扫 1MB 中文库，单核上约 1 秒。用 nice 降到最低优先级，
-	   保证它不和每秒一次的实时帧抢 CPU，否则新 ID 出现的那几帧会明显卡顿。 */
-	sh("(SCRIPT_NAME=/api/cnjob QUERY_STRING= nice -n 19 ucode /www-dash/api/api.uc >/dev/null 2>&1; rm -rf " + sq(lk) + ") &");
+	   保证它不和每秒一次的实时帧抢 CPU，否则新 ID 出现的那几帧会明显卡顿。
+	   注意：sh() 是 fork 子 shell，会完整继承本 CGI 的 REMOTE_ADDR；而 cmdCnJob
+	   的入口守卫见到 REMOTE_ADDR 就返回 forbidden，导致补查一次都跑不起来。
+	   这里显式清空该变量，否则后台任务会被自己的守卫拦死。 */
+	sh("(REMOTE_ADDR= SCRIPT_NAME=/api/cnjob QUERY_STRING= nice -n 19 ucode /www-dash/api/api.uc >/dev/null 2>&1; rm -rf " + sq(lk) + ") &");
 }
 /* 后台任务：按清单扫中文库，结果写进持久反查缓存，下一帧实时接口即可命中。
    每轮先删清单再干活：干活期间若有新通话登记了新清单，循环会立刻接着处理，
@@ -2482,6 +2485,27 @@ function lhBuildBody(st, file, c2id) {
 	return r;
 }
 
+/* 后台补查是异步的：记录入库那一刻呼号可能还没查到，展示缓存里就留成空呼号。
+   补查完成只改 lookup 缓存，不改变日志/持久化的签名，因此展示缓存不会自然失效——
+   若不在这里就地回填，界面要等下一次通联或 5 分钟超时才更新。
+   lookupLoad() 有请求级缓存，这里只做几十条内存查找，代价可忽略。 */
+function lhPatchCalls(rows) {
+	let c = lookupLoad(), hit = 0;
+	for (let r in rows) {
+		if (r == null || type(r) != "object") continue;
+		let id = trim(r.id ?? "");
+		if (!length(id)) continue;
+		let e = c.m["I|" + CN_CSV + "|" + id];
+		if (e == null) e = c.m["R|" + id];
+		if (e == null) continue;
+		let ch = false;
+		if (!length(r.callsign ?? "") && length(e.call ?? "")) { r.callsign = e.call; ch = true; }
+		if (!length(r.addr ?? "") && length(e.addr ?? "")) { r.addr = e.addr; ch = true; }
+		if (ch) hit++;
+	}
+	return hit;
+}
+
 function cmdLastheard() {
 	let file = logFileFor("MMDVM");
 	/* 呼号库变化才必须全量重算；日志变化由 /api/live 增量入库并直接改写展示缓存。
@@ -2505,7 +2529,14 @@ function cmdLastheard() {
 			/* 状态没变就不重算，但最多复用 5 分钟：GPS 图标有 30 分钟有效期、
 			   设置里的本机坐标也可能被改，低频重算一次即可 */
 			let storeOk = cachedAge <= 300 && length(v.storeSig ?? "") && v.storeSig == storeSig;
-			if (dbOk && (liveFresh || storeOk || v.sig == sig || (!fresh && cachedAge <= 30))) { out(v.body); return; }
+			if (dbOk && (liveFresh || storeOk || v.sig == sig || (!fresh && cachedAge <= 30))) {
+				/* 后台补查可能已经填上了呼号/地址，就地回填后再返回并写回缓存 */
+				if (lhPatchCalls(cachedBody) > 0) {
+					v.body = cachedBody;
+					try { writeCache(LH_CACHE, v); } catch (e) {}
+				}
+				out(cachedBody); return;
+			}
 		}
 	}
 	/* 需要重算：先拿单飞锁，拿不到说明已有实例在跑。这里宁可返回旧列表也不能返回空列表——
@@ -3475,6 +3506,7 @@ function cmdOta() {
 const FW_DIR = "/tmp/fw-ota";
 const FW_IMAGE = FW_DIR + "/image.bin";
 const FW_RC = FW_DIR + "/rc";
+const FW_SHA = FW_DIR + "/sha";
 const FW_STATE_FILE = FW_DIR + "/state.json";
 const FW_DEFAULT_SRC = "https://gitee.com/xyinmaster/mmdvm-openwrt-ota/raw/main/fw/";
 const FW_DEFAULT_ALT = "https://ghproxy.net/https://raw.githubusercontent.com/1083808255/dashboard-ota/main/fw/";
@@ -3568,8 +3600,16 @@ function fwStatus() {
 		let ok = (rcVal == 0);
 		if (ok && total > 0 && got != total) ok = false;
 		if (ok) {
+			/* sha256 由后台下载命令算完写入 FW_SHA，这里只读结果。
+			   10.4MB 在单核上算一次约 4 秒，若放在 status 里同步算，
+			   下载刚完成的那次轮询会被拖过前端 8 秒超时，进度条卡在 80 多不动。
+			   FW_RC 先写、FW_SHA 后写，两者之间可能被读到：此时不算失败，
+			   保持 downloading 让前端继续轮询，等 sha 落盘再判定 */
 			let want = lc(trim(s.sha ?? ""));
-			let gotSha = lc(trim(split(trim(sh("sha256sum " + sq(FW_IMAGE) + " 2>/dev/null")), " ")[0]));
+			let gotSha = lc(trim(FS.readfile(FW_SHA) ?? ""));
+			if (!length(gotSha)) return { ok: true, phase: phase, current: fwVersion(), board: fwBoard(),
+				version: trim(s.version ?? ""), versionName: trim(s.versionName ?? ""),
+				total: total, got: got, error: "", notes: trim(s.notes ?? "") };
 			if (!length(want) || gotSha != want) ok = false;
 		}
 		if (ok) {
@@ -3649,7 +3689,7 @@ function cmdFw() {
 		if (!length(sha) || size <= 0) return fwWriteFail("固件清单缺少 sha256/size");
 		if (fwFreeKb() < int(size / 1024) + 2048) return fwWriteFail("内存空间不足，无法下载固件");
 		sh("mkdir -p " + sq(FW_DIR));
-		sh("rm -f " + sq(FW_IMAGE) + " " + sq(FW_RC));
+		sh("rm -f " + sq(FW_IMAGE) + " " + sq(FW_RC) + " " + sq(FW_SHA));
 		fwStateWrite({ phase: "downloading", total: size, sha: sha, version: trim(sprintf("%s", m.version ?? "")),
 			versionName: trim(m.versionName ?? ""), board: board, notes: trim(m.notes ?? ""),
 			url: u, started: time() });
@@ -3658,6 +3698,8 @@ function cmdFw() {
 		   用户离开页面后设备会一直停在“服务已停止”。锁也由后台命令释放，
 		   避免用户离开页面后再次点击下载启动第二个 uclient-fetch。 */
 		sh("(uclient-fetch -q -T 300 -O " + sq(FW_IMAGE) + " " + sq(u) + "; echo $? > " + sq(FW_RC)
+			+ "; sha256sum " + sq(FW_IMAGE) + " 2>/dev/null | cut -d' ' -f1 > " + sq(FW_SHA)
+			+ "; [ -s " + sq(FW_SHA) + " ] || echo none > " + sq(FW_SHA)
 			+ "; /etc/init.d/mmdvmhost start >/dev/null 2>&1; /etc/init.d/dmrgateway start >/dev/null 2>&1"
 			+ "; rm -rf " + sq(lockDir("fwwrite")) + ") >/dev/null 2>&1 &");
 		return out({ ok: true, phase: "downloading" });
