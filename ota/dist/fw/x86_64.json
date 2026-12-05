@@ -1,9 +1,9 @@
 {
-    "version":  "V0.668",
-    "versionName":  "V0.668",
+    "version":  "V0.669",
+    "versionName":  "V0.669",
     "target":  "x86/64",
-    "url":  "https://gitee.com/xyinmaster/mmdvm-openwrt-ota/releases/download/fw-V0.668/openwrt-x86-64-generic-squashfs-combined-V0.668.img.gz",
-    "sha256":  "66fa877923c8edcc371dda195a97b421a5496e0d3be15bc56956786a52fb0714",
-    "size":  19917420,
-    "notes":  "x86/64 整机固件 V0.668：呼号库切换为中文库 ids-cn.csv + 全球库 ids-world.csv（境外呼号显示城市/省份/国家），每日按清单只下载变化的库，lite 由全球库生成；内置 LuCI 与仪表盘 V0.685。"
+    "url":  "https://gitee.com/xyinmaster/mmdvm-openwrt-ota/releases/download/fw-V0.669/openwrt-x86-64-generic-squashfs-combined-V0.669.img.gz",
+    "sha256":  "5ed5b91e888b976198beb29f5c15952790be752ab6223590d1de1cd6b455aeeb",
+    "size":  19919490,
+    "notes":  "x86/64 整机固件 V0.669：修复实时通联显示迟缓、偶发不显示——不再扫描旧 DMRIds.dat，中文呼号不再触发 16.9MB 全球库全表扫描，新呼号首帧由 1-2 秒降到 0.1 秒级；最近通联去重前补齐 DMR ID，同一呼号不再重复。内置仪表盘 V0.687。整机升级保留配置，呼号库在联网启动约 10 分钟后自动同步。"
 }

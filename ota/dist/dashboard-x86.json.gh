@@ -1,9 +1,9 @@
 {
-    "version":  "V0.685",
-    "url":  "https://ghproxy.net/https://raw.githubusercontent.com/1083808255/dashboard-ota/main/dashboard-x86-V0.685.tar.gz",
-    "sha256":  "fe03e7afd149b7892553c6a1b5c50c42999403cbb6255abc2dd7f9fd6af089a5",
-    "size":  170158,
-    "notes":  "仪表盘更新 V0.685（x86）：呼号库改为中文库 ids-cn.csv + 全球库 ids-world.csv，境外呼号显示城市/省份/国家；单条查询缓存按库修改时间自动刷新，修正地址显示 None。",
+    "version":  "V0.687",
+    "url":  "https://ghproxy.net/https://raw.githubusercontent.com/1083808255/dashboard-ota/main/dashboard-x86-V0.687.tar.gz",
+    "sha256":  "d47c16738c0bdf6528344d33186e5abac0a34b0444e7476b5d5d819389ecb841",
+    "size":  170671,
+    "notes":  "修复实时通联显示迟缓/偶发不显示：x86 不再扫描旧 DMRIds.dat；中文呼号不再触发 16.9MB 全球库全表扫描，新呼号首帧延迟由 1-2 秒降到 0.1 秒级；最近通联去重前补齐 DMR ID，同一呼号不再重复显示。",
     "endpoints":  [
                       "auth",
                       "basic",
