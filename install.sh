@@ -30,17 +30,27 @@ $PKG/www-dash/app.html
 $PKG/www-dash/index.html
 $PKG/www-dash/VERSION
 $PKG/www-dash/api/api.uc
+$PKG/usr/bin/mmdvm-log-clean
+$PKG/usr/bin/mmdvm-dashboard-bc-guard
+$PKG/etc/init.d/mmdvm-ids
+$PKG/etc/init.d/mmdvm-ch341
+"
+# MT7628 只用 GitHub 预合并库的 ids-cn.csv + dashboard_ids.cache，不再有 lite/radiowo/bg4esi；
+# 其余机型仍走原来的三库脚本
+if [ "$DEV" = mt7628 ]; then
+	REQUIRED="$REQUIRED
+$PKG/usr/bin/mmdvm-ids-github-sync
+"
+else
+	REQUIRED="$REQUIRED
 $PKG/usr/bin/mmdvm-ids-sync
 $PKG/usr/bin/mmdvm-ids-lite
 $PKG/usr/bin/mmdvm-radiowo-sync
 $PKG/usr/bin/mmdvm-bg4esi-sync
-$PKG/usr/bin/mmdvm-log-clean
-$PKG/usr/bin/mmdvm-dashboard-bc-guard
 $PKG/etc/init.d/mmdvm-radiowo
 $PKG/etc/init.d/mmdvm-bg4esi
-$PKG/etc/init.d/mmdvm-ids
-$PKG/etc/init.d/mmdvm-ch341
 "
+fi
 missing=""
 for f in $REQUIRED; do
 	[ -f "$f" ] || missing="$missing $f"
@@ -83,23 +93,35 @@ done
 
 # 呼号库 / DMR ID 查询等辅助脚本
 rm -f "$BIN/mmdvm-idlookup"
-cp "$PKG/usr/bin/mmdvm-ids-sync" "$BIN/mmdvm-ids-sync"
-cp "$PKG/usr/bin/mmdvm-ids-lite" "$BIN/mmdvm-ids-lite"
 # 联网等待脚本只有部分机型提供（MT7628 首次开机延迟下载用），存在才安装
 if [ -f "$PKG/usr/bin/mmdvm-net-wait" ]; then
 	cp "$PKG/usr/bin/mmdvm-net-wait" "$BIN/mmdvm-net-wait"
 	chmod 0755 "$BIN/mmdvm-net-wait"
 fi
-cp "$PKG/usr/bin/mmdvm-radiowo-sync" "$BIN/mmdvm-radiowo-sync"
-cp "$PKG/usr/bin/mmdvm-bg4esi-sync" "$BIN/mmdvm-bg4esi-sync"
 cp "$PKG/usr/bin/mmdvm-log-clean" "$BIN/mmdvm-log-clean"
 cp "$PKG/usr/bin/mmdvm-dashboard-bc-guard" "$BIN/mmdvm-dashboard-bc-guard"
-chmod 0755 "$BIN/mmdvm-ids-sync" "$BIN/mmdvm-ids-lite" "$BIN/mmdvm-radiowo-sync" "$BIN/mmdvm-bg4esi-sync" "$BIN/mmdvm-log-clean" "$BIN/mmdvm-dashboard-bc-guard"
-cp "$PKG/etc/init.d/mmdvm-radiowo" "$INIT/mmdvm-radiowo"
-cp "$PKG/etc/init.d/mmdvm-bg4esi" "$INIT/mmdvm-bg4esi"
+# 版本常量抓取（Host 版本 / 网关版本 / 板型），由 mmdvmhost init 启动后调用
+if [ -f "$PKG/usr/bin/mmdvm-boardinfo" ]; then
+	cp "$PKG/usr/bin/mmdvm-boardinfo" "$BIN/mmdvm-boardinfo"
+	chmod 0755 "$BIN/mmdvm-boardinfo"
+fi
+chmod 0755 "$BIN/mmdvm-log-clean" "$BIN/mmdvm-dashboard-bc-guard"
+if [ "$DEV" = mt7628 ]; then
+	cp "$PKG/usr/bin/mmdvm-ids-github-sync" "$BIN/mmdvm-ids-github-sync"
+	chmod 0755 "$BIN/mmdvm-ids-github-sync"
+else
+	cp "$PKG/usr/bin/mmdvm-ids-sync" "$BIN/mmdvm-ids-sync"
+	cp "$PKG/usr/bin/mmdvm-ids-lite" "$BIN/mmdvm-ids-lite"
+	cp "$PKG/usr/bin/mmdvm-radiowo-sync" "$BIN/mmdvm-radiowo-sync"
+	cp "$PKG/usr/bin/mmdvm-bg4esi-sync" "$BIN/mmdvm-bg4esi-sync"
+	chmod 0755 "$BIN/mmdvm-ids-sync" "$BIN/mmdvm-ids-lite" "$BIN/mmdvm-radiowo-sync" "$BIN/mmdvm-bg4esi-sync"
+	cp "$PKG/etc/init.d/mmdvm-radiowo" "$INIT/mmdvm-radiowo"
+	cp "$PKG/etc/init.d/mmdvm-bg4esi" "$INIT/mmdvm-bg4esi"
+	chmod 0755 "$INIT/mmdvm-radiowo" "$INIT/mmdvm-bg4esi"
+fi
 cp "$PKG/etc/init.d/mmdvm-ids" "$INIT/mmdvm-ids"
 cp "$PKG/etc/init.d/mmdvm-ch341" "$INIT/mmdvm-ch341"
-chmod 0755 "$INIT/mmdvm-radiowo" "$INIT/mmdvm-bg4esi" "$INIT/mmdvm-ids" "$INIT/mmdvm-ch341"
+chmod 0755 "$INIT/mmdvm-ids" "$INIT/mmdvm-ch341"
 "$INIT/mmdvm-ids" enable >/dev/null 2>&1
 "$INIT/mmdvm-ids" start >/dev/null 2>&1 || true
 "$INIT/mmdvm-ch341" enable >/dev/null 2>&1
@@ -124,17 +146,33 @@ fi
 SYSUPGRADE=/etc/sysupgrade.conf
 mkdir -p /etc
 [ -f "$SYSUPGRADE" ] || printf '# MMDVM 整机升级保留的用户配置\n' > "$SYSUPGRADE"
-for f in \
-	/etc/mmdvm/dashboard.json \
-	/etc/mmdvm/livecfg.json \
-	/etc/mmdvm/dashboard-ota.json \
-	/etc/mmdvm/MMDVM.ini \
-	/etc/mmdvm/DMRGateway.ini \
-	/etc/mmdvm/DMRIds.dat \
-	/etc/mmdvm/dashboard_ids.cache \
-	/etc/mmdvm/DMRIds.lite \
-	/etc/mmdvm/radiowo_user.csv \
-	/etc/mmdvm/bg4esi.csv; do
+# MT7628 只用 ids-cn.csv + dashboard_ids.cache，不再保留 lite 与两个旧中文库
+if [ "$DEV" = mt7628 ]; then
+	KEEP_FILES="
+/etc/mmdvm/dashboard.json
+/etc/mmdvm/livecfg.json
+/etc/mmdvm/dashboard-ota.json
+/etc/mmdvm/MMDVM.ini
+/etc/mmdvm/DMRGateway.ini
+/etc/mmdvm/dashboard_ids.cache
+/etc/mmdvm/ids-cn.csv
+"
+else
+	KEEP_FILES="
+/etc/mmdvm/dashboard.json
+/etc/mmdvm/livecfg.json
+/etc/mmdvm/dashboard-ota.json
+/etc/mmdvm/MMDVM.ini
+/etc/mmdvm/DMRGateway.ini
+/etc/mmdvm/DMRIds.dat
+/etc/mmdvm/dashboard_ids.cache
+/etc/mmdvm/ids-cn.csv
+/etc/mmdvm/DMRIds.lite
+/etc/mmdvm/radiowo_user.csv
+/etc/mmdvm/bg4esi.csv
+"
+fi
+for f in $KEEP_FILES; do
 	grep -qxF "$f" "$SYSUPGRADE" 2>/dev/null || echo "$f" >> "$SYSUPGRADE"
 done
 
@@ -147,19 +185,26 @@ add_cron() {
 	echo "$1" >> "$CRON"
 }
 
-# ID→呼号库：每天 03:37 从 RadioID 同步一次，运行时只查本地文件
-IDS_CRON='37 3 * * * /usr/bin/mmdvm-ids-sync'
-add_cron "$IDS_CRON"
+# 呼号库同步：MT7628 只用 GitHub 预合并的 ids-cn.csv + dashboard_ids.cache，
+# 每天北京时间 02:50 拉一次清单，sha256 未变的文件不重复下载
+if [ "$DEV" = mt7628 ]; then
+	sed -i '\|/usr/bin/mmdvm-ids-sync|d; \|/usr/bin/mmdvm-ids-lite|d; \|/usr/bin/mmdvm-bg4esi-sync|d; \|/usr/bin/mmdvm-radiowo-sync|d; \|mmdvm-ids-github-sync|d' "$CRON" 2>/dev/null
+	add_cron '50 2 * * * /usr/bin/mmdvm-ids-github-sync >/dev/null 2>&1'
+else
+	# ID→呼号库：每天 03:37 从 RadioID 同步一次，运行时只查本地文件
+	IDS_CRON='37 3 * * * /usr/bin/mmdvm-ids-sync'
+	add_cron "$IDS_CRON"
 
-# 中文呼号库：每天 03:17 / 03:23 同步一次，运行时只查本地文件
-BG_CRON='17 3 * * * /usr/bin/mmdvm-bg4esi-sync >/dev/null 2>&1'
-RW_CRON='23 3 * * * /usr/bin/mmdvm-radiowo-sync >/dev/null 2>&1'
-add_cron "$BG_CRON"
-add_cron "$RW_CRON"
+	# 中文呼号库：每天 03:17 / 03:23 同步一次，运行时只查本地文件
+	BG_CRON='17 3 * * * /usr/bin/mmdvm-bg4esi-sync >/dev/null 2>&1'
+	RW_CRON='23 3 * * * /usr/bin/mmdvm-radiowo-sync >/dev/null 2>&1'
+	add_cron "$BG_CRON"
+	add_cron "$RW_CRON"
 
-# 硬件屏用的精简 ID 库：每小时刷新一次（46/86 全量 + 最近heard过）
-LITE_CRON='9 * * * * /usr/bin/mmdvm-ids-lite >/dev/null 2>&1'
-add_cron "$LITE_CRON"
+	# 硬件屏用的精简 ID 库：每小时刷新一次（46/86 全量 + 最近heard过）
+	LITE_CRON='9 * * * * /usr/bin/mmdvm-ids-lite >/dev/null 2>&1'
+	add_cron "$LITE_CRON"
+fi
 
 # 日志清理：每天 04:07 删除 2 天前的 MMDVM 日志（/var/log 为内存盘）
 LOG_CRON='7 4 * * * /usr/bin/mmdvm-log-clean'
@@ -235,10 +280,19 @@ else
 fi
 
 /etc/init.d/uhttpd restart
-/etc/init.d/mmdvm-radiowo enable
-/etc/init.d/mmdvm-radiowo start >/dev/null 2>&1 || true
-/etc/init.d/mmdvm-bg4esi enable
-/etc/init.d/mmdvm-bg4esi start >/dev/null 2>&1 || true
+if [ "$DEV" = mt7628 ]; then
+	# 旧链路服务在 7628 上已废弃，停掉避免继续拉旧库
+	for s in mmdvm-radiowo mmdvm-bg4esi; do
+		[ -x "$INIT/$s" ] || continue
+		"$INIT/$s" stop >/dev/null 2>&1 || true
+		"$INIT/$s" disable >/dev/null 2>&1 || true
+	done
+else
+	/etc/init.d/mmdvm-radiowo enable
+	/etc/init.d/mmdvm-radiowo start >/dev/null 2>&1 || true
+	/etc/init.d/mmdvm-bg4esi enable
+	/etc/init.d/mmdvm-bg4esi start >/dev/null 2>&1 || true
+fi
 
 # 所有 cron 条目已写入，统一重启一次
 /etc/init.d/cron restart >/dev/null 2>&1 || true

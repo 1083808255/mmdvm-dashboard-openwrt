@@ -35,7 +35,6 @@ if ! uci -q get uhttpd.dashboard >/dev/null 2>&1; then
 	uci commit uhttpd
 fi
 
-[ -x /etc/init.d/mmdvm-radiowo ] && /etc/init.d/mmdvm-radiowo enable
-[ -x /etc/init.d/mmdvm-bg4esi ] && /etc/init.d/mmdvm-bg4esi enable
+[ -x /etc/init.d/mmdvm-ids ] && /etc/init.d/mmdvm-ids enable
 
 exit 0

@@ -5,8 +5,7 @@ let FS = require("fs");
 const INI_DIR = "/etc/mmdvm/";
 /* 呼号/地址库路径需在使用它们的 lookupSig() 之前定义：ucode 函数捕获的是定义时可见的词法值 */
 const ID_CACHE = "/etc/mmdvm/dashboard_ids.cache";
-const RW_CSV   = "/etc/mmdvm/radiowo_user.csv";
-const BG_CSV   = "/etc/mmdvm/bg4esi.csv";
+const CN_CSV  = "/etc/mmdvm/ids-cn.csv";
 const STATE   = "/etc/mmdvm/dashboard.json";
 /* 实时语音功能开关：{"enabled":true|false}，缺失时按机型取默认值 */
 const LIVECFG = "/etc/mmdvm/livecfg.json";
@@ -30,7 +29,15 @@ const LH_MAX_RECS = 300;   /* 最多保留的通联条数，超出淘汰最早�
 const LH_MAX_SEEN = 400;   /* 去重签名上限，需覆盖 LH_MAX_RECS 以免旧记录被重复入库 */
 const LH_GPS_TTL  = 1800;  /* 通联 GPS 图标最长保留 30 分钟 */
 const STATUS_CACHE = "/tmp/dashboard_status.cache";
+/* 本次开机的版本常量：Host 版本、网关版本、热点板型号/固件。
+   这三项只在 MMDVMHost 启动瞬间写一次启动横幅，随后被 D 级日志冲出 logread，
+   日志按天滚动后当天文件里也没有，所以不能每次请求都去扫日志。
+   开机时由 init 脚本抢先抓取写入，接口只在缺失时兜底解析；/tmp 重启即失效。 */
+const BOARDINFO = "/tmp/dashboard_boardinfo.json";
 const LIVE_CACHE   = "/tmp/dashboard_live.cache";
+/* 呼号/地址后台补查任务：实时帧只读持久缓存，未查到过的 ID/呼号写进这里交给后台进程；
+   只保留最新一份，新通话到来时旧任务作废（相当于「放弃旧的、改查下一个」）。 */
+const CNJOB        = "/tmp/dashboard_cnjob.json";
 const PING_CACHE   = "/tmp/dashboard_ping.json";
 const CPU_CACHE    = "/tmp/dashboard_cpu.json";
 const PHYS_CACHE   = "/tmp/dashboard_physmem.cache";
@@ -63,6 +70,25 @@ function sq(s) {
 	return "'" + o + "'";
 }
 function rnd(x) { return int(x + 0.5); }
+/* 从 offset 起读文件尾部：优先用 ucode 内建 seek/read，避免每次 fork 一次 tail。
+   单核 580MHz 上一次 fork+tail 约 15~25ms，实时接口每秒都要读一次增量，
+   这些 fork 会直接把 CPU 拉满。open/seek/read 在同一进程内完成，开销可忽略。
+   读失败时退回 tail，保证兼容旧 ucode 构建。 */
+function readFrom(file, off) {
+	if (!(off > 0)) return FS.readfile(file) ?? "";
+	let f = FS.open(file, "r");
+	if (f != null) {
+		let ok = false, buf = "";
+		try {
+			/* 本机 ucode：seek(off) 单参可用；seek(off,"set") 返回 null 且定位失败 */
+			if (f.seek(off) != null) ok = true;
+			if (ok) buf = f.read("all") ?? "";
+		} catch (e) { ok = false; }
+		f.close();
+		if (ok) return buf;
+	}
+	return sh("tail -c +" + (off + 1) + " " + sq(file));
+}
 /* 每个 CGI 进程一个唯一后缀：并发请求写 /tmp pattern 文件时不会互相覆盖。
    直接读 /proc/self/stat 取 PID，不再为每个请求 fork 一次 cat/uuid。 */
 let _selfStat = FS.readfile("/proc/self/stat") ?? "";
@@ -134,6 +160,28 @@ function ini(file) {
 		}
 	}
 	return res;
+}
+/* ini 解析结果缓存：4KB 的 MMDVM.ini 在单核上解析一次约 60ms，
+   而实时接口每秒都要读 duplex/模式。按「路径+大小+mtime」校验，
+   ini 一被改写签名就变，立即重新解析，不会读到旧配置。 */
+const INI_CACHE = "/tmp/dashboard_ini.cache";
+function iniCached(file) {
+	/* 本次请求内改过 ini 时以内存内容为准，不读缓存 */
+	if (INI_LINES[file] != null) return ini(file);
+	let st = FS.stat(file);
+	if (st == null) return {};
+	let sig = file + "|" + st.size + "|" + st.mtime;
+	let c = null;
+	try { c = json(FS.readfile(INI_CACHE) ?? ""); } catch (e) { c = null; }
+	if (type(c) == "object" && c != null && type(c.m) == "object" && c.m[file] != null &&
+	    c.m[file].sig == sig && type(c.m[file].v) == "object") return c.m[file].v;
+	let v = ini(file);
+	let m = (type(c) == "object" && c != null && type(c.m) == "object") ? c.m : {};
+	m[file] = { sig: sig, v: v };
+	/* 此处不能调 writeCache：本函数定义在它之前，字节码模式没有函数提升 */
+	let tmp = INI_CACHE + ".tmp";
+	try { FS.writefile(tmp, sprintf("%J", { m: m })); FS.rename(tmp, INI_CACHE); } catch (e2) {}
+	return v;
 }
 /* 整份 ini 写入前的完整性校验：前端「高级」页或表单页若提交残缺内容
    （例如 [HD44780] 只剩 I2CAddress），直接覆盖会让 MMDVMHost 启动即崩溃。
@@ -250,28 +298,47 @@ function staleGet(path, maxAge) {
    绝不再启动第二个重算进程——这是防止「某次慢请求超时后进程不退出、轮询继续发、
    单核进程越积越多」雪崩的最后一道闸。锁用时间戳，进程崩溃后最多 stale 秒自动释放。 */
 function lockDir(name) { return "/tmp/dashboard_" + name + ".lockd"; }
-function inFlightDone(name) { sh("rm -rf " + sq(lockDir(name))); }
+function inFlightDone(name) {
+	let d = lockDir(name);
+	FS.unlink(d + "/t");
+	FS.rmdir(d);
+}
+/* 锁时间戳用内建读，不再 fork cat：实时接口每秒都要查两次锁，
+   单核上一次 fork 十几毫秒，光查锁就能把 CPU 顶满。 */
+function lockStamp(dir) {
+	let v = FS.readfile(dir + "/t");
+	if (v == null) return "";
+	return trim(v);
+}
 /* 只读检查：实时轮询用它避开正在跑的 lastheard 全量重算，
    不会像 inFlight() 那样顺手抢到锁把对方挡住。 */
 function lockHeld(name, stale) {
-	let t = trim(sh("cat " + sq(lockDir(name) + "/t") + " 2>/dev/null"));
+	let t = lockStamp(lockDir(name));
 	return length(t) && (time() - int(t)) < stale;
 }
 /* 原子锁：mkdir 只有一个进程能成功，避免 read-then-write 的竞态。
+   用 ucode 内建 mkdir（成功返回 true、已存在返回 null），不再 fork shell；
+   实时接口每秒都要抢一次 live 锁，fork 版光抢锁就要十几毫秒。
    锁目录里的时间戳只作进程崩溃后的兜底；正常完成时由调用方 inFlightDone 立即释放。 */
 function inFlight(name, stale) {
 	let d = lockDir(name);
 	let now = sprintf("%d", time());
-	/* mkdir 与写时间戳放在同一条 shell 命令里：目录存在时 t 一定已经写好，
-	   不会让第二个进程在「刚 mkdir、还没写 t」的窗口里误判为过期锁。 */
-	let grab = "mkdir " + sq(d) + " 2>/dev/null && printf '%s' " + now + " > " + sq(d + "/t") + " && echo ok";
-	if (trim(sh(grab)) == "ok") return false;
+	if (FS.mkdir(d) != null) {
+		/* 抢到锁后立刻写时间戳；写失败也继续，锁本身已能挡住并发 */
+		FS.writefile(d + "/t", now);
+		return false;
+	}
 	/* 目录已存在：时间戳有效说明确实有实例在跑；过期则删除后重试一次，
 	   避免进程崩溃后锁永久卡死。 */
-	let t = trim(sh("cat " + sq(d + "/t") + " 2>/dev/null"));
+	let t = lockStamp(d);
 	if (length(t) && (time() - int(t)) < stale) return true;
-	sh("rm -rf " + sq(d));
-	return trim(sh(grab)) == "ok" ? false : true;
+	FS.unlink(d + "/t");
+	FS.rmdir(d);
+	if (FS.mkdir(d) != null) {
+		FS.writefile(d + "/t", now);
+		return false;
+	}
+	return true;
 }
 /* 呼号/地址查询结果短缓存：同一批呼号的 grep / awk 结果 60 秒内不再重复 fork。
    这类数据一天内基本不变，实时性只影响新出现的呼号，60 秒足够 */
@@ -280,18 +347,25 @@ const MEMO = "/tmp/dashboard_memo.json";
    就用新组合做 key 会让 memo 全部失效，7628 上每次都要 awk 整份 CSV（约 1.7 秒）。
    这里按单个 ID / 呼号缓存命中，未查到也记空值，避免重复扫库。
    放 /root（overlay）而不是 /tmp：/tmp 重启即清空，开机后第一次打开通联页
-   又要全量扫 4.65MB 的 ID 库和 CSV，单核上要十几秒。缓存只在出现新 ID/呼号时
+   又要全量扫 4.66MB 的 cache 和 CSV，单核上要十几秒。缓存只在出现新 ID/呼号时
    追加写入，日常写 flash 次数很少。 */
 const LOOKUP_CACHE = "/root/dashboard_lookup.json";
 function lookupSig() {
-	return fileSig(INI_DIR + "DMRIds.dat") + "|" + fileSig(BG_CSV) + "|" +
-	       fileSig(RW_CSV) + "|" + fileSig(ID_CACHE);
+	return fileSig(INI_DIR + "DMRIds.dat") + "|" + fileSig(CN_CSV) + "|" +
+	       fileSig(ID_CACHE);
 }
+/* 请求内复用：单次 /api/live 会依次走 idFor / resolveCalls / cnLookupCached，
+   三处都要整份反查缓存。14KB JSON 在单核上解析一次约 45ms，不缓存就白跑三遍。
+   写入时由 lookupSave 同步更新这里，保证同请求内后续读取能看到刚补的结果。 */
+let LOOKUP_MEM = null;
 function lookupLoad() {
+	if (LOOKUP_MEM != null) return LOOKUP_MEM;
 	let sig = lookupSig(), c = null;
 	try { c = json(FS.readfile(LOOKUP_CACHE) ?? ""); } catch (e) { c = null; }
-	if (type(c) != "object" || c == null || type(c.m) != "object")
-		return { sig: sig, m: {} };
+	if (type(c) != "object" || c == null || type(c.m) != "object") {
+		LOOKUP_MEM = { sig: sig, m: {} };
+		return LOOKUP_MEM;
+	}
 	if ((c.sig ?? "") != sig) {
 		/* 库文件每日更新后不要把已解析的呼号/地址全部丢掉：呼号/地址是稳定事实，
 		   保留有结果的项，只丢弃「未查到」的空项（它们可能在库更新后变为可解析）。
@@ -304,6 +378,7 @@ function lookupLoad() {
 		}
 		c = { sig: sig, m: keep };
 	}
+	LOOKUP_MEM = c;
 	return c;
 }
 function lookupSave(c) {
@@ -316,6 +391,8 @@ function lookupSave(c) {
 		for (let i = 0; i < length(arr) - 5000; i++) delete m[arr[i].k];
 	}
 	writeCache(LOOKUP_CACHE, { sig: c.sig, m: m });
+	/* 本请求后续读取直接命中同一份对象，不必再解析一遍刚写出的文件 */
+	LOOKUP_MEM = c;
 }
 function keyOf(prefix, a, b) {
 	let s = prefix;
@@ -461,7 +538,7 @@ function directConnected(file) {
 	if (same && type(c.off) == "int" && c.off > 0 && c.off <= st.size) from = c.off;
 	/* 回退 200 字节，避免把上次末尾的半行当成新行解析 */
 	if (from > 200) from -= 200;
-	let chunk = (from > 0) ? sh("tail -c +" + (from + 1) + " " + file) : (FS.readfile(file) ?? "");
+	let chunk = readFrom(file, from);
 	for (let l in split(chunk, "\n")) {
 		if (index(l, "Logged into the master successfully") >= 0) conn = true;
 		else if (index(l, "Connection to the master has timed out") >= 0) conn = false;
@@ -542,7 +619,7 @@ function gpsBySlot(file) {
 	let from = 0;
 	if (same && type(c.off) == "int" && c.off > 0 && c.off <= st.size) from = c.off;
 	if (from > 4096) from -= 4096;
-	let chunk = (from > 0) ? sh("tail -c +" + (from + 1) + " " + file) : (FS.readfile(file) ?? "");
+	let chunk = readFrom(file, from);
 	for (let l in split(chunk, "\n")) {
 		let sl = slotOf(l);
 		/* 语音头方向：received RF = 本机手台上行，received network = 远端下行 */
@@ -603,7 +680,7 @@ function gpsBySlot(file) {
 }
 /* 通话 GPS 缓存时长（分钟，10~1440，默认 60）：存于 [Info] GPS_CacheMinutes，MMDVMHost 会忽略该键 */
 function gpsCacheMinutes() {
-	let inf = (ini(INI_DIR + "MMDVM.ini")["Info"] ?? {});
+	let inf = (iniCached(INI_DIR + "MMDVM.ini")["Info"] ?? {});
 	let mins = +trim(inf.GPS_CacheMinutes ?? "");
 	if (!(mins >= 10 && mins <= 1440)) {
 		let hrs = +trim(inf.GPS_CacheHours ?? "");
@@ -808,7 +885,7 @@ function parseQso(logfile) {
 	}
 	let data = "", base = from;
 	if (from > 0) {
-		data = sh("tail -c +" + (from + 1) + " " + file);
+		data = readFrom(file, from);
 	} else {
 		data = FS.readfile(file) ?? "";
 		/* 首次或换文件：只解析末尾一段，base 记录被丢弃的字节数，保证偏移可续 */
@@ -1134,16 +1211,59 @@ function parseQsoSafe(file) {
 }
 
 /* ---------- 呼号 <-> DMR ID ---------- */
-/* 增量缓存：已解析过的呼号直接命中，避免每次请求都 grep 2.9MB 的 DMRIds.dat。
-   同样放 /root 持久化：冷启动全库扫描（DMRIds + 4.65MB ID 库）要 16 秒左右。 */
+/* 增量缓存：已解析过的呼号直接命中，避免每次请求都 grep 镜像自带的 DMRIds.dat。
+   同样放 /root 持久化：冷启动全库扫描（DMRIds + 4.66MB cache）要 16 秒左右。 */
 const IDNAME_CACHE = "/root/dashboard_idnames.json";
+const ID_BYCALL = "/etc/mmdvm/dashboard_ids_by_call";
+/* 在「呼号<TAB>ID」且按呼号字节序（LC_ALL=C）、同呼号按 ID 数值升序的已打开文件里
+   二分定位呼号，返回该呼号的第一行（即最小 ID），找不到返回 null。
+   cache 按 ID 排序、呼号列乱序，无法二分，只能整库 awk（单核 10 秒）；
+   云端每日同步时额外产出本索引，单个呼号约 10ms。
+   注意：ucode 字节码模式下函数不提升，本函数必须定义在调用方 idFor() 之前。 */
+function sortedByCallH(f, size, target) {
+	let lo = 0, hi = size;
+	while (hi - lo > 4096) {
+		let mid = int((lo + hi) / 2);
+		f.seek(mid);
+		let buf = f.read(2048) ?? "";
+		if (!length(buf)) break;
+		let skip = 0;
+		if (mid > 0) {
+			let nl = index(buf, "\n");
+			if (nl < 0) { lo = mid + length(buf); continue; }
+			skip = nl + 1;   /* 对齐到行首 */
+		}
+		let S = mid + skip;
+		if (S >= hi) break;
+		let rest = substr(buf, skip), nl2 = index(rest, "\n");
+		if (nl2 < 0) { lo = S; continue; }
+		let line = substr(rest, 0, nl2), tab = index(line, "\t");
+		let cs = (tab >= 0) ? substr(line, 0, tab) : line;
+		if (cs < target) lo = S + nl2 + 1;
+		else hi = S;
+	}
+	/* 从 lo 前 4KB 起顺序找：同一呼号最多 70 个 ID（约 1KB），足够覆盖重复行 */
+	let start = (lo > 4096) ? lo - 4096 : 0;
+	f.seek(start);
+	let buf = f.read((hi - start) + 512) ?? "";
+	if (!length(buf)) return null;
+	let skip = 0;
+	if (start > 0) { let nl = index(buf, "\n"); if (nl >= 0) skip = nl + 1; }
+	let part = substr(buf, skip), arr = split(part, "\n");
+	for (let i = 0; i < length(arr); i++) {
+		let tab = index(arr[i], "\t");
+		if (tab < 0) continue;
+		if (substr(arr[i], 0, tab) == target) return arr[i];
+	}
+	return null;
+}
 function idFor(calls) {
 	let res = {};
 	if (!length(calls)) return res;
-	/* 呼号→ID 查精简库与 MMDVMHost 原库；4.65MB 完整库只在缓存签名里参与，
-	   用于库更新后让「未命中」项重新有机会解析，不再整库扫描 */
-	let files = [], sig = "v2";
-	for (let f in [INI_DIR + "DMRIds.dat", INI_DIR + "DMRIds.lite", ID_CACHE]) {
+	/* 呼号→ID 查按呼号排序的索引 dashboard_ids_by_call（可二分）；
+	   cache 4.66MB 只在缓存签名里参与，用于库更新后让「未命中」项重新有机会解析 */
+	let files = [], sig = "v3";
+	for (let f in [INI_DIR + "DMRIds.dat", ID_CACHE, ID_BYCALL]) {
 		let st = FS.stat(f);
 		if (st == null) continue;
 		push(files, f);
@@ -1152,8 +1272,8 @@ function idFor(calls) {
 	let d = FS.readfile(IDNAME_CACHE);
 	let c = (d != null) ? json(d) : null;
 	if (type(c) != "object" || c == null || type(c.m) != "object" || (c.sig ?? "") != sig) {
-		/* 精简库每小时重建一次会让整份缓存失效。呼号→ID 是稳定事实，
-		   保留已命中的项，只清掉未命中项，避免每小时都全库重扫。 */
+		/* 精简库每日更新会让整份缓存失效。呼号→ID 是稳定事实，
+		   保留已命中的项，只清掉未命中项，避免每天同步后都全库重扫。 */
 		let keep = {};
 		if (type(c) == "object" && c != null && type(c.m) == "object")
 			for (let k in c.m) if (length(c.m[k] ?? "")) keep[k] = c.m[k];
@@ -1168,7 +1288,7 @@ function idFor(calls) {
 	let hadMiss = length(miss);
 	if (hadMiss) {
 		/* 先看反查缓存：resolveCalls() 解析「ID→呼号」时已把「呼号→ID」写进同一个缓存，
-		   境外呼号大多能在这里命中，不必再整库扫描 4.65MB 完整库（单核上要 11 秒） */
+		   境外呼号大多能在这里命中，不必再整库扫描 4.66MB cache（单核上要 11 秒） */
 		let lc = lookupLoad(), still = [];
 		for (let cs in miss) {
 			let e = lc.m["C|" + cs];
@@ -1178,20 +1298,39 @@ function idFor(calls) {
 		miss = still;
 	}
 	if (length(miss)) {
+		/* 优先查云端预生成的「呼号→ID」索引：文件按呼号字节序排序，二分查找毫秒级。
+		   旧固件/未同步时索引不存在，退回整库 awk 扫描（单核 10 秒）。 */
+		let bst = FS.stat(ID_BYCALL);
+		if (bst != null && (+bst.size) > 0) {
+			let fh = FS.open(ID_BYCALL, "r");
+			if (fh != null) {
+				let bsize = +bst.size, still2 = [];
+				for (let cs in miss) {
+					let line = sortedByCallH(fh, bsize, cs);
+					if (line == null) { push(still2, cs); continue; }
+					let tab = index(line, "\t");
+					let id = (tab >= 0) ? substr(line, tab + 1) : "";
+					if (length(id)) { res[cs] = id; m[cs] = id; }
+					else push(still2, cs);
+				}
+				fh.close();
+				miss = still2;
+			}
+		}
+	}
+	if (length(miss)) {
 		let pat = tmpPath("calls");
 		let s = "";
 		for (let cs in miss) s += cs + "\n";
 		FS.writefile(pat, s);
 		/* BusyBox 的 grep -F -f 对每个模式都全文件扫一遍（300 个呼号要 20 秒以上），
-		   改用 awk 一次扫描 + 哈希匹配。DMRIds 库为「ID<TAB>呼号」，个别版本空格分隔，默认 FS 两者都兼容。
-		   先扫 260KB 的精简库：它由完整库按「46/86 + 最近出现」筛出，中文网络里绝大多数
-		   呼号都能在这一个小文件里命中；再扫原库补齐。4.65MB 完整库不再参与扫描：
-		   MMDVMHost 只按原库解析呼号，日志里出现的新呼号必然在原库或精简库里。 */
+		   改用 awk 一次扫描 + 哈希匹配。cache 为「ID<TAB>呼号」，个别版本空格分隔，默认 FS 两者都兼容。
+		   先扫 cache（32 万行），再扫镜像自带的 DMRIds.dat 补齐。 */
 		let remain = {}, nremain = 0;
 		for (let cs in miss) { remain[cs] = 1; nremain++; }
 		let prog = tmpPath("awk");
 		FS.writefile(prog, "NR==FNR{w[$0]=1;next} ($2 in w) { print $1 \"\\t\" $2 }\n");
-		for (let f in [INI_DIR + "DMRIds.lite", INI_DIR + "DMRIds.dat"]) {
+		for (let f in [ID_CACHE, INI_DIR + "DMRIds.dat"]) {
 			if (nremain == 0) break;
 			if (FS.stat(f) == null) continue;
 			for (let l in split(sh("awk -f " + sq(prog) + " " + sq(pat) + " " + sq(f) + " 2>/dev/null"), "\n")) {
@@ -1214,7 +1353,7 @@ function idFor(calls) {
 	return res;
 }
 /* 在「ID<TAB>呼号」且按 ID 升序的已打开文件里二分定位单个 ID，返回整行，找不到返回 null。
-   7628 单核整库 awk 扫描 4.65MB 要 11 秒；二分每轮只读 2KB、只解析一行判断方向，
+   7628 单核整库 awk 扫描 4.66MB 要 11 秒；二分每轮只读 2KB、只解析一行判断方向，
    窗口缩到 4KB 后再顺序扫完，单个 ID 约 10ms。 */
 function sortedByIdH(f, size, target) {
 	let want = +target, lo = 0, hi = size, hit = null;
@@ -1256,7 +1395,7 @@ function sortedByIdH(f, size, target) {
 	}
 	return hit;
 }
-/* ID→呼号：只读每日同步的文件（mmdvm-ids-sync 生成），运行时不再联网查询；
+/* ID→呼号：只读每日同步的 dashboard_ids.cache，运行时不再联网查询；
    文件里没有的直接放弃，界面只显示 ID */
 function resolveCalls(idlist) {
 	let res = {}, c = lookupLoad(), miss = [];
@@ -1267,10 +1406,10 @@ function resolveCalls(idlist) {
 		else push(miss, id);
 	}
 	if (!length(miss)) return res;
-	/* 精简库与每日缓存优先；最后退回镜像自带的 DMRIds.dat（同样按 ID 升序，可二分）。
-	   刚刷机、17MB 全量库还没同步完时，精简库和 cache 都不存在，靠它也能显示呼号。 */
+	/* cache 与镜像自带的 DMRIds.dat 优先（同样按 ID 升序，可二分）。
+	   刚刷机、全球库还没同步完时 cache 不存在，靠 DMRIds.dat 也能显示呼号。 */
 	let dbs = [];
-	for (let f in [INI_DIR + "DMRIds.lite", ID_CACHE, INI_DIR + "DMRIds.dat"]) {
+	for (let f in [ID_CACHE, INI_DIR + "DMRIds.dat"]) {
 		let st = FS.stat(f);
 		if (st == null || !((+st.size) > 0)) continue;
 		let fh = FS.open(f, "r");
@@ -1288,14 +1427,14 @@ function resolveCalls(idlist) {
 	let now = time();
 	for (let id in miss) {
 		c.m["R|" + id] = { t: now, call: res[id] ?? "" };
-		/* 顺带记下反查关系，idFor() 后续查「呼号→ID」时可直接命中，不必扫 4.65MB 库 */
+		/* 顺带记下反查关系，idFor() 后续查「呼号→ID」时可直接命中，不必扫 4.66MB cache */
 		if (length(res[id] ?? "")) c.m["C|" + res[id]] = { t: now, id: id };
 	}
 	lookupSave(c);
 	return res;
 }
 
-/* ---------- 中国呼号地址（radiowo 86 / BG4ESI 46，路径见文件顶部） ---------- */
+/* ---------- 中国呼号地址（ids-cn.csv，已合并 BH4GYL/ESI/radiowo） ---------- */
 function fmtAddr(state, city, remark) {
 	let a = trim(state ?? ""), b = trim(city ?? ""), c = trim(remark ?? "");
 	let s = a;
@@ -1387,18 +1526,105 @@ function csvLookup(csvPath, idlist, clist, stateCol, cityCol, remarkCol) {
 	sh("rm -f " + sq(ip) + " " + sq(cp));
 	return out;
 }
-/* radiowo 格式: ID,CALLSIGN,NAME,CITY,STATE,COUNTRY,REMARKS → STATE=5,CITY=4,REMARKS=7 */
-function rwLookup(idlist, clist) { return csvLookup(RW_CSV, idlist, clist, 5, 4, 7); }
-/* BG4ESI(stripped.csv) 格式: ID,CALLSIGN,FIRST_NAME,LAST_NAME,CITY,STATE,COUNTRY → STATE=6,CITY=5,无REMARKS */
-function bgLookup(idlist, clist) { return csvLookup(BG_CSV, idlist, clist, 6, 5, 0); }
+/* 中文库 ids-cn.csv 格式: ID,CALLSIGN,FIRST_NAME,LAST_NAME,CITY,STATE,COUNTRY
+   → STATE=6,CITY=5,无 REMARKS；已按 BH4GYL > ESI > radiowo 合并 */
+function cnLookup(idlist, clist) { return csvLookup(CN_CSV, idlist, clist, 6, 5, 0); }
 
-/* 46/86 开头的中国 DMR ID：46 用 BG4ESI，86 用 radiowo */
-function isCnId(id) {
-	let p = substr(id, 0, 2);
-	return (p == "46" || p == "86");
+/* 只读缓存的版本：实时帧用它，命中就用，未命中只登记给后台，绝不在此 fork awk 扫库。
+   返回 { out: csvLookup 同构结果, missIds: [], missCalls: [] } */
+function cnLookupCached(idlist, clist) {
+	let out = { call: {}, addrId: {}, addrCall: {}, call2id: {} };
+	let missIds = [], missCalls = [];
+	if (!length(idlist) && !length(clist)) return { out: out, missIds: missIds, missCalls: missCalls };
+	let c = lookupLoad(), e;
+	for (let id in idlist) {
+		e = c.m["I|" + CN_CSV + "|" + id];
+		if (e == null) { push(missIds, id); continue; }
+		if (length(e.call ?? "")) { out.call[id] = e.call; out.call2id[e.call] = id; }
+		if (length(e.addr ?? "")) out.addrId[id] = e.addr;
+	}
+	for (let call in clist) {
+		e = c.m["C|" + CN_CSV + "|" + call];
+		if (e == null) { push(missCalls, call); continue; }
+		if (length(e.id ?? "")) { out.call2id[call] = e.id; out.call[e.id] = call; }
+		if (length(e.addr ?? "")) out.addrCall[call] = e.addr;
+	}
+	return { out: out, missIds: missIds, missCalls: missCalls };
 }
-function is46Id(id) { return substr(id, 0, 2) == "46"; }
-function is86Id(id) { return substr(id, 0, 2) == "86"; }
+
+/* 中文库补查放到后台：新 ID/呼号第一次出现时，awk 扫 1MB ids-cn.csv 要 1 秒左右，
+   放在实时帧里会让 /api/live 卡顿并拉高单核占用。这里只登记「待查清单」，
+   由后台进程去扫库，实时帧继续先显示 ID。
+   只保留最新一份任务：下一次通话到来时直接覆盖旧任务，等于放弃还没查完的旧呼号。 */
+function cnJobKick(ids, calls) {
+	if (!length(ids) && !length(calls)) return;
+	let o = { ids: [], calls: [] };
+	for (let x in ids) if (length(x)) push(o.ids, x);
+	for (let x in calls) if (length(x)) push(o.calls, x);
+	let lk = "/tmp/dashboard_cnjob.lockd";
+	/* 与待办清单完全相同、且后台仍在跑：不必重复登记。
+	   通话中日志每秒都有新行，实时帧会反复走到这里；若每次都覆盖清单，
+	   后台会把同一批 ID 反复扫库（单次约 1 秒），白白占满单核。 */
+	let old = null;
+	try { old = json(FS.readfile(CNJOB) ?? ""); } catch (e) { old = null; }
+	let sameList = (a, b) => {
+		let x = sort(a ?? [], (p, q) => (p < q) ? -1 : ((p > q) ? 1 : 0));
+		let y = sort(b ?? [], (p, q) => (p < q) ? -1 : ((p > q) ? 1 : 0));
+		return join(",", x) == join(",", y);
+	};
+	if (type(old) == "object" && old != null && FS.stat(lk) != null &&
+	    sameList(type(old.ids) == "array" ? old.ids : [], o.ids) &&
+	    sameList(type(old.calls) == "array" ? old.calls : [], o.calls)) return;
+	/* 直接覆盖：下一次通话的清单取代上一次。旧清单若还没查完，后台会放弃它改查新的，
+	   不会让过期的呼号一直占着队列。 */
+	try { writeCache(CNJOB, o); } catch (e) { return; }
+	if (trim(sh("mkdir " + sq(lk) + " 2>/dev/null && echo ok")) != "ok") {
+		/* 后台还在跑：它每轮会重新读清单，本次登记的内容由它接着处理。
+		   锁目录超过 120 秒未更新视为后台已崩，清掉后重新拉起。 */
+		let st = FS.stat(lk);
+		if (st != null && time() - (st.mtime ?? 0) > 120) {
+			sh("rm -rf " + sq(lk));
+			if (trim(sh("mkdir " + sq(lk) + " 2>/dev/null && echo ok")) != "ok") return;
+		} else return;
+	}
+	/* 后台补查要 awk 扫 1MB 中文库，单核上约 1 秒。用 nice 降到最低优先级，
+	   保证它不和每秒一次的实时帧抢 CPU，否则新 ID 出现的那几帧会明显卡顿。 */
+	sh("(SCRIPT_NAME=/api/cnjob QUERY_STRING= nice -n 19 ucode /www-dash/api/api.uc >/dev/null 2>&1; rm -rf " + sq(lk) + ") &");
+}
+/* 后台任务：按清单扫中文库，结果写进持久反查缓存，下一帧实时接口即可命中。
+   每轮先删清单再干活：干活期间若有新通话登记了新清单，循环会立刻接着处理，
+   等于「上一个没查完就放弃，改查下一个」。 */
+function cmdCnJob() {
+	let n = 0;
+	while (n < 8) {
+		let j = null;
+		try { j = json(FS.readfile(CNJOB) ?? ""); } catch (e) { j = null; }
+		if (type(j) != "object" || j == null) break;
+		sh("rm -f " + sq(CNJOB));
+		let ids = (type(j.ids) == "array") ? j.ids : [];
+		let calls = (type(j.calls) == "array") ? j.calls : [];
+		if (!length(ids) && !length(calls)) break;
+		cnLookup(ids, calls);
+		n++;
+	}
+}
+
+/* 中文库覆盖的 DMR ID 前缀：46 内地、86、454 香港、455 澳门、100 */
+function isCnId(id) {
+	let p2 = substr(id, 0, 2), p3 = substr(id, 0, 3);
+	return (p2 == "46" || p2 == "86" || p3 == "454" || p3 == "455" || p3 == "100");
+}
+/* 只把「ID 属于中文库前缀」的呼号交给 ids-cn.csv 反查。
+   境外呼号在中文库里永远查不到，送进去只会让后台白扫一遍 1MB CSV（单核约 1 秒）。
+   ID 尚未解析出来时先保留，避免漏掉暂时查不到 ID 的中国呼号。 */
+function cnCallsOnly(calls, ids) {
+	let r = [];
+	for (let c in calls) {
+		let id = ids[c] ?? "";
+		if (!length(id) || isCnId(id)) push(r, c);
+	}
+	return r;
+}
 
 /* ---------- 端点实现 ---------- */
 /* 自动探测：I2C 总线（/dev/i2c-N）与串口（/dev/ttyUSB* 等）
@@ -1441,7 +1667,7 @@ function cmdStatus() {
 			if (s != null) return s;
 		}
 	}
-	let m = ini(INI_DIR + "MMDVM.ini");
+	let m = iniCached(INI_DIR + "MMDVM.ini");
 	let g = m["General"] ?? {}, inf = m["Info"] ?? {}, mod = m["Modem"] ?? {};
 	let dmr = m["DMR"] ?? {};
 	let dmrN = m["DMR Network"] ?? {};
@@ -1461,7 +1687,7 @@ function cmdStatus() {
 	if (match(modemBus, /^[0-9]+$/) == null) modemBus = "";
 	/* 串口自动探测：USB/ACM/AMA/HS 四类 */
 	let serialPorts = scanSerialPorts();
-	let nw = ini(INI_DIR + "DMRGateway.ini") ?? {};
+	let nw = iniCached(INI_DIR + "DMRGateway.ini") ?? {};
 	let st = state();
 	/* 直连服务器默认 BrandMeister 4602（未保存过时使用；自定义服务器未填名称时用地址显示） */
 	let srvAddr = trim(st.dmrServerAddress ?? "");
@@ -1619,98 +1845,56 @@ function cmdStatus() {
 	let ml = "";
 	for (let x in modes) ml += (length(ml) ? "/" : "") + x;
 
-	let curState = "Idle", ver = "MMDVMHost";
-	/* 单次遍历同时取最后一条模式切换与首条版本号，避免重复 split 整份日志 */
-	let verFound = false;
+	let curState = "Idle";
 	for (let l in split(mlog, "\n")) {
 		let s = between(l, "Mode set to ", null);
 		if (s != null) curState = trim(s);
-		if (!verFound) {
-			let v = between(l, "MMDVMHost-", " is running");
-			if (v != null && length(trim(v))) { ver = "MMDVMHost-" + trim(v); verFound = true; }
-		}
 	}
-	/* 日志按 UTC 日期滚动，跨天后新文件里还没有启动行，用上次解析到的版本兜底；
-	   首次（缓存未建立，如刚重启）则回看上一份日志，取最后一次启动的版本 */
-	let verCache = FS.readfile("/tmp/dashboard_ver");
-	let verCached = (verCache != null) ? trim(verCache) : "";
-	if (match(verCached, /^MMDVMHost-[0-9A-Za-z]+$/) == null) verCached = "";
-	if (!verFound) {
-		if (length(verCached)) {
-			ver = verCached;
-		} else {
-			let prev = newestLogs("MMDVM", 2)[1] ?? "";
-			if (length(prev)) {
-				let g = between(sh("grep -o 'MMDVMHost-[0-9A-Za-z]* is running' " + prev + " | tail -1"), "MMDVMHost-", " is running");
-				if (g != null && length(trim(g))) {
-					ver = "MMDVMHost-" + trim(g);
-					try { FS.writefile("/tmp/dashboard_ver", ver + "\n"); } catch (e) {}
-				}
-			}
-		}
-	} else if (verCached != ver) {
-		try { FS.writefile("/tmp/dashboard_ver", ver + "\n"); } catch (e) {}
+	/* 本次开机的版本常量：Host 版本、网关版本、热点板型号/固件。
+	   这三项只在进程启动瞬间打印一次，而且只进 logd 不进日志文件，
+	   很快被 D 级日志冲出环形缓冲；因此开机时由 mmdvm-boardinfo 抢先抓取写入
+	   BOARDINFO，这里只读常量，不再每次请求都扫日志。 */
+	let bi = null;
+	try { bi = json(FS.readfile(BOARDINFO) ?? ""); } catch (e) { bi = null; }
+	if (type(bi) != "object") bi = null;
+	let ver = "", gwVer = "", modemType = "", modemFw = "";
+	if (bi != null) {
+		let v = trim(sprintf("%s", bi.ver ?? ""));
+		if (match(v, /^MMDVMHost-[0-9A-Za-z]+$/) != null) ver = v;
+		let w = trim(sprintf("%s", bi.gw ?? ""));
+		if (match(w, /^DMRGateway-[0-9A-Za-z]+$/) != null) gwVer = w;
+		modemType = trim(sprintf("%s", bi.type ?? ""));
+		modemFw = trim(sprintf("%s", bi.fw ?? ""));
 	}
-	/* DMRGateway 版本：启动行是 “DMRGateway-YYYYMMDD is starting”，跨天兜底同上 */
-	let gwVer = "", gwFound = false;
-	/* 当前网关日志（最新一份）：启动行写在当天日志里，跨天再由缓存与全量 grep 兜底 */
-	let gwData = "";
-	let gwFile = newestLogs("DMRGateway", 1)[0] ?? "";
-	if (length(gwFile)) gwData = FS.readfile(gwFile) ?? "";
-	/* 必须按行匹配：日志里 “DMRGateway-xxx exited on receipt of SIGTERM” 也会出现该前缀，
-	   跨行截取会把整段关停日志当作版本号 */
-	for (let l in split(gwData, "\n")) {
-		if (index(l, " is starting") < 0) continue;
-		let v = between(l, "DMRGateway-", " is starting");
-		if (v != null && length(trim(v))) { gwVer = "DMRGateway-" + trim(v); gwFound = true; }
-	}
-	let gwVerCache = FS.readfile("/tmp/dashboard_gwver");
-	let gwCached = (gwVerCache != null) ? trim(gwVerCache) : "";
-	/* 缓存只接受形如 DMRGateway-20250607 的值，防止旧的脏缓存继续外显 */
-	if (match(gwCached, /^DMRGateway-[0-9A-Za-z]+$/) == null) gwCached = "";
-	if (!gwFound) {
-		if (length(gwCached)) {
-			gwVer = gwCached;
-		} else {
-			/* 当前日志里没有启动行时，回看所有日志，取最后一次启动（文件名按日期递增） */
-			let g = between(sh("grep -h -o 'DMRGateway-[0-9A-Za-z]* is starting' /var/log/mmdvm/DMRGateway-*.log 2>/dev/null | tail -1"), "DMRGateway-", " is starting");
-			if (g != null && length(trim(g))) gwVer = "DMRGateway-" + trim(g);
+	/* 兜底：开机脚本没抓到横幅时（如长时间无人访问、logd 已冲掉），
+	   版本号取二进制内嵌的构建日期；解析一次后立即固化为本次开机的常量，
+	   避免每个状态请求都 fork strings。 */
+	if (!length(ver) || !length(gwVer)) {
+		if (!length(ver)) {
+			let s = trim(sh("strings /usr/bin/MMDVMHost 2>/dev/null | grep -E '^20[0-9]{6}$' | head -1"));
+			if (length(s)) ver = "MMDVMHost-" + s;
 		}
-	}
-	if (length(gwVer) && (gwVerCache == null || trim(gwVerCache) != gwVer))
-		try { FS.writefile("/tmp/dashboard_gwver", gwVer + "\n"); } catch (e) {}
-	/* 热点板型号与固件版本：取自 MMDVMHost 启动日志的 protocol 行
-	   形如 “MMDVM protocol version: 1, description: MMDVM_HS_Dual_Hat-v1.5.2 20201108 ...” */
-	let modemType = "", modemFw = "";
-	let mdCache = null;
-	try { mdCache = json(FS.readfile("/tmp/dashboard_modem.json") ?? ""); } catch (e) { mdCache = null; }
-	/* 解析成功缓存 6 小时；解析失败（如刚重启时日志还没写入）只缓存 2 分钟 */
-	let mdTtl = (type(mdCache) == "object" && mdCache != null && length(mdCache.type ?? "") ? 21600 : 120);
-	if (type(mdCache) == "object" && mdCache != null && (time() - (+(mdCache.t ?? 0))) <= mdTtl) {
-		modemType = mdCache.type ?? "";
-		modemFw = mdCache.fw ?? "";
-	} else {
-		/* 只扫最新一个日志文件：历史日志累计可达 10MB，全量 grep 会把单核设备 I/O 拖垮 */
-		let lastLog = trim(sh("ls -t /var/log/mmdvm/MMDVM-*.log 2>/dev/null | head -1"));
-		let ln = length(lastLog) ? trim(sh("grep -ah 'MMDVM protocol version:' \"" + lastLog + "\" 2>/dev/null | tail -1")) : "";
-		/* protocol 行只在 MMDVMHost 启动时写一次，日志按天滚动后当天文件里可能没有，
-		   此时回看全部日志取最后一次启动的记录（有 6 小时缓存，不会频繁触发） */
-		if (!length(ln))
-			ln = trim(sh("grep -ah 'MMDVM protocol version:' /var/log/mmdvm/MMDVM-*.log 2>/dev/null | tail -1"));
-		let d = between(ln, "description: ", null);
-		if (d != null) {
-			let tok = split(trim(d), " ")[0];
-			let p = index(tok, "-v");
-			if (p > 0) { modemType = substr(tok, 0, p); modemFw = substr(tok, p + 2); }
-			else modemType = tok;
+		if (!length(gwVer)) {
+			let s = trim(sh("strings /usr/bin/DMRGateway 2>/dev/null | grep -E '^20[0-9]{6}$' | head -1"));
+			if (length(s)) gwVer = "DMRGateway-" + s;
 		}
-		/* 无论是否解析成功都写缓存，避免解析失败时每次请求都重新扫描日志 */
-		try { FS.writefile("/tmp/dashboard_modem.json", sprintf("%J", { t: time(), type: modemType, fw: modemFw }) + "\n"); } catch (e) {}
-		if (!length(modemType) && type(mdCache) == "object" && mdCache != null) {
-			modemType = mdCache.type ?? "";
-			modemFw = mdCache.fw ?? "";
-		}
+		/* 写回前复查一次：开机抓取脚本可能刚写入含板型的完整数据，不能覆盖掉 */
+		let cur = null;
+		try { cur = json(FS.readfile(BOARDINFO) ?? ""); } catch (e) { cur = null; }
+		if (type(cur) != "object") cur = null;
+		let nv = {
+			ver: ver, gw: gwVer,
+			type: length(modemType) ? modemType : trim(sprintf("%s", (cur ?? {}).type ?? "")),
+			fw: length(modemFw) ? modemFw : trim(sprintf("%s", (cur ?? {}).fw ?? "")),
+			t: time()
+		};
+		if (length(nv.ver) && (cur == null
+			|| trim(sprintf("%s", cur.ver ?? "")) != nv.ver
+			|| trim(sprintf("%s", cur.gw ?? "")) != nv.gw))
+			try { writeCache(BOARDINFO, nv); } catch (e) {}
 	}
+	if (!length(ver)) ver = "MMDVMHost";
+
 
 	let body = {
 		hostname: hostname(),
@@ -2078,10 +2262,14 @@ function lhDeltaDue() {
 	let d = null;
 	try { d = json(FS.readfile(LH_DELTA) ?? ""); } catch (e) { d = null; }
 	if (type(d) != "object" || d == null) return true;
-	/* 增量攒到一定量才整份刷回：否则每次通联都要重写越来越大的增量文件 */
+	/* 增量攒到一定量才整份刷回：否则每次通联都要重写越来越大的增量文件。
+	   记录满 300 条后每条新通联都会淘汰一条旧记录，若因此整份刷回，
+	   单核上每通联要卡 0.8 秒（93KB 写 overlay），所以淘汰不再触发整份写，
+	   改为最多每 10 分钟落一次盘，靠 lhLoad 叠加增量后自行裁剪。 */
 	let n = (type(d.recs) == "array") ? length(d.recs) : 0;
 	let sn = (type(d.seen) == "array") ? length(d.seen) : 0;
-	return (n >= 100 || sn >= 300);
+	if (n >= 100 || sn >= 300) return true;
+	return (time() - (+d.t || 0)) >= 600;
 }
 
 /* 记录去重签名：日志重启/轮转后会重复解析旧内容，用结束时间+身份做水位，
@@ -2130,8 +2318,8 @@ function lhRecTrim(st) {
 /* 历史缓存只按呼号库签名判断有效性；日志变化由 /api/live 增量入库后主动改写缓存，
    这样通话结束时前端的 ?fresh=1 直接命中缓存，不用再等一次 5~13 秒全量解析。 */
 function lhDbSig() {
-	return fileSig(INI_DIR + "DMRIds.dat") + "#" + fileSig(BG_CSV) + "#" +
-	       fileSig(RW_CSV) + "#" + fileSig(ID_CACHE);
+	return fileSig(INI_DIR + "DMRIds.dat") + "#" + fileSig(CN_CSV) + "#" +
+	       fileSig(ID_CACHE);
 }
 function lhSig(file) { return fileSig(file) + "#" + lhDbSig(); }
 /* 展示缓存签名：列表内容只取决于持久化状态（整份状态 + 未刷回增量），与日志大小无关。
@@ -2264,30 +2452,26 @@ function lhBuildBody(st, file, c2id) {
 		let extra = idFor(miss);
 		for (let c in extra) ids[c] = extra[c];
 	}
-	let ids46 = [], ids86 = [], otherIds = [];
+	let idsCn = [], otherIds = [];
 	for (let x in idlist) {
-		if (is46Id(x)) push(ids46, x);
-		else if (is86Id(x)) push(ids86, x);
+		if (isCnId(x)) push(idsCn, x);
 		else push(otherIds, x);
 	}
 	let id2call = resolveCalls(otherIds);
-	/* 46 开头用 BG4ESI，86 开头用 radiowo */
-	let bg = bgLookup(ids46, calls);
-	let rw = rwLookup(ids86, calls);
-	for (let k in bg.call) id2call[k] = bg.call[k];
-	for (let k in rw.call) id2call[k] = rw.call[k];
-	/* 地址合并：BG4ESI 优先（46），radiowo 次之（86），互不妨碍 */
+	/* 中文库统一用 ids-cn.csv（已合并 BH4GYL/ESI/radiowo）。
+	   同样只读缓存：未命中先按 ID 显示并登记后台补查，不让整页列表等 1 秒扫库。 */
+	let cnr = cnLookupCached(idsCn, cnCallsOnly(calls, ids));
+	let cn = cnr.out;
+	if (length(cnr.missIds) || length(cnr.missCalls)) cnJobKick(cnr.missIds, cnr.missCalls);
+	for (let k in cn.call) id2call[k] = cn.call[k];
 	let addrMap = {};
-	for (let k in bg.addrId) addrMap[k] = bg.addrId[k];
-	for (let k in rw.addrId) addrMap[k] = rw.addrId[k];
+	for (let k in cn.addrId) addrMap[k] = cn.addrId[k];
 	let addrCall = {};
-	for (let k in bg.addrCall) addrCall[k] = bg.addrCall[k];
-	for (let k in rw.addrCall) addrCall[k] = rw.addrCall[k];
+	for (let k in cn.addrCall) addrCall[k] = cn.addrCall[k];
 	/* 呼号→ID 合并（DMRIds.dat 查不到时用数据库反查） */
 	let call2id = {};
-	for (let k in bg.call2id) call2id[k] = bg.call2id[k];
-	for (let k in rw.call2id) call2id[k] = rw.call2id[k];
-	let inf = (ini(INI_DIR + "MMDVM.ini")["Info"] ?? {});
+	for (let k in cn.call2id) call2id[k] = cn.call2id[k];
+	let inf = (iniCached(INI_DIR + "MMDVM.ini")["Info"] ?? {});
 	let lg1 = localGps(file);
 	let myLat = lg1 ? +lg1.lat : +trim(inf.Latitude ?? ""), myLon = lg1 ? +lg1.lon : +trim(inf.Longitude ?? "");
 	let ctx = { id2call: id2call, ids: ids, call2id: call2id, addrMap: addrMap, addrCall: addrCall,
@@ -2354,10 +2538,10 @@ function cmdLastheard() {
 	}
 	let mres = lhMergeRecs(st, recs, c2id);
 	if (mres.added || mres.seenChanged) {
-		let trimmed = lhRecTrim(st);
-		/* 整份流水体积较大，整份写回要 1 秒以上：淘汰/增量过大时才刷回，
-		   普通新记录只写小增量，重启后由 lhLoad() 回放 */
-		if (trimmed > 0 || lhDeltaDue()) lhSave(st);
+		lhRecTrim(st);
+		/* 与 /api/live 保持一致：淘汰不再触发整份刷回（93KB 写 overlay 约 0.8 秒），
+		   只按增量节流落盘，避免每次通联都卡一下 */
+		if (lhDeltaDue()) lhSave(st);
 		else lhDeltaWrite(mres.dirty, mres.sigs, st);
 	}
 	let r = lhBuildBody(st, file, c2id);
@@ -2397,7 +2581,7 @@ function bmDeviceId() {
 		let id = trim(ids[0].id ?? "");
 		if (length(id)) return bmWithEssid(id, e0);
 	}
-	let m = ini(INI_DIR + "MMDVM.ini");
+	let m = iniCached(INI_DIR + "MMDVM.ini");
 	return bmWithEssid(trim((m["DMR"] ?? {}).Id ?? ""), e0);
 }
 function bmKey() { return trim(state().bmApiKey ?? ""); }
@@ -2531,15 +2715,32 @@ function cmdTgPost() {
 
 function cmdLive() {
 	let file = logFileFor("MMDVM");
-	/* 实时接口只做同一秒内去重（0.7 秒轮询下几乎每次都重新解析），
-	   保证通联显示实时性；单次解析已是增量读取日志尾部 */
-	let cached = shortGet(LIVE_CACHE, 0, null);
-	if (cached != null) return cached;
+	/* 按日志签名缓存：日志一有新行（语音头/音频统计/结束行）签名立刻变化并强制重算，
+	   保证不漏显；日志静止时最多复用 3 秒，让「刚结束再显示 3 秒」的时效窗口正常推进，
+	   不会把已结束的通话冻在页面上。命中缓存时不再 fork tail、不解析日志。 */
+	let cached = shortGet(LIVE_CACHE, 3, file);
+	if (cached != null) {
+		/* 命中缓存时重新裁剪「已结束」条目：body.slots 里的 ended 项带着固定结束时刻
+		   endTs，超过 3 秒就必须从本帧移除，否则「刚结束再显示 3 秒」会被缓存
+		   拖成最多 6 秒（错显）。active 条目是实时状态，不受影响。 */
+		let now2 = time();
+		if (type(cached.slots) == "object" && cached.slots != null) {
+			let keep = {};
+			for (let k in cached.slots) {
+				let s = cached.slots[k];
+				if (type(s) == "object" && s != null && s.ended && s.endTs != null && now2 - s.endTs > 3) continue;
+				keep[k] = s;
+			}
+			cached.slots = keep;
+		}
+		return cached;
+	}
 	/* 1 秒轮询下，单次解析一旦跨秒就会被第二个 CGI 重复执行。拿不到锁时直接返回
 	   上一帧（30 秒内），绝不并发重算；首次没有缓存才返回空闲帧。 */
 	/* MMDVM.ini 解析放在锁判断之前：锁冲突兜底帧也要带真实的 duplex/mode，
-	   否则前端会按单工渲染、错误隐藏时隙1（弱机上锁冲突时偶发）。 */
-	let m = ini(INI_DIR + "MMDVM.ini");
+	   否则前端会按单工渲染、错误隐藏时隙1（弱机上锁冲突时偶发）。
+	   用 iniCached：按签名复用，避免每帧都花约 60ms 重解析同一份 4KB 配置。 */
+	let m = iniCached(INI_DIR + "MMDVM.ini");
 	let duplex = (m["General"] ?? {}).Duplex == "1";
 	let modes = [];
 	if ((m["DMR"] ?? {}).Enable == "1") push(modes, "DMR");
@@ -2587,10 +2788,10 @@ function cmdLive() {
 			let c2id = length(nc) ? idFor(nc) : {};
 			let mres = lhMergeRecs(st, need, c2id);
 			if (mres.added || mres.seenChanged) {
-				let trimmed = lhRecTrim(st);
-				/* 淘汰时整份刷回；普通新记录先写小增量，
-				   增量攒多后再整份刷回，避免 7628 上每通联都卡近 1 秒 */
-				if (trimmed > 0 || lhDeltaDue()) lhSave(st);
+				lhRecTrim(st);
+				/* 整份刷回要写 93KB 到 overlay，单核上约 0.8 秒。只有增量攒多、
+				   或距上次落盘超过 10 分钟时才整份写；平时只写几 KB 增量。 */
+				if (lhDeltaDue()) lhSave(st);
 				else lhDeltaWrite(mres.dirty, mres.sigs, st);
 			}
 			lhIng = { st: st, need: need, c2id: c2id, mres: mres };
@@ -2614,7 +2815,7 @@ function cmdLive() {
 		act[k] = { p: p, ts: ts };
 	}
 
-	/* 刚结束的通话再展示 8 秒，避免一松 PTT 就什么都看不到 */
+	/* 刚结束的通话再展示 3 秒，避免一松 PTT 就什么都看不到 */
 	let last = {};
 	let recs = q.recs;
 	for (let i = length(recs) - 1; i >= 0; i--) {
@@ -2625,7 +2826,7 @@ function cmdLive() {
 		let ts = epochOf(r.ts);
 		/* 用「结束时刻」判断新旧：长通话的开始时间可能早于窗口起点，用开始时间会把刚结束的通话丢掉 */
 		let ets = ts + (r.dur ?? 0);
-		if (!ts || now - ets > 8) break;
+		if (!ts || now - ets > 3) break;
 		last[key] = { r: r, ts: ts };
 	}
 
@@ -2649,28 +2850,26 @@ function cmdLive() {
 		}
 	}
 	let ids = idFor(calls);
-	let ids46 = [], ids86 = [], otherIds = [];
+	let idsCn = [], otherIds = [];
 	for (let x in idlist) {
-		if (is46Id(x)) push(ids46, x);
-		else if (is86Id(x)) push(ids86, x);
+		if (isCnId(x)) push(idsCn, x);
 		else push(otherIds, x);
 	}
 	let id2call = resolveCalls(otherIds);
 	let allids = [];
 	for (let x in idlist) push(allids, x);
 	for (let c in ids) push(allids, ids[c]);
-	/* 46 开头用 BG4ESI，86 开头用 radiowo */
-	let bg = bgLookup(ids46, calls);
-	let rw = rwLookup(ids86, calls);
-	for (let k in bg.call) id2call[k] = bg.call[k];
-	for (let k in rw.call) id2call[k] = rw.call[k];
-	/* 地址合并：BG4ESI 优先（46），radiowo 次之（86），互不妨碍 */
+	/* 中文库统一用 ids-cn.csv（已合并 BH4GYL/ESI/radiowo）。
+	   实时帧只读缓存：没查到的 ID/呼号先按 ID 显示，登记给后台补查，
+	   避免这一帧 fork awk 扫 1MB CSV（单核约 1 秒）把实时接口拖住。 */
+	let cnr = cnLookupCached(idsCn, cnCallsOnly(calls, ids));
+	let cn = cnr.out;
+	if (length(cnr.missIds) || length(cnr.missCalls)) cnJobKick(cnr.missIds, cnr.missCalls);
+	for (let k in cn.call) id2call[k] = cn.call[k];
 	let addrMap = {};
-	for (let k in bg.addrId) addrMap[k] = bg.addrId[k];
-	for (let k in rw.addrId) addrMap[k] = rw.addrId[k];
+	for (let k in cn.addrId) addrMap[k] = cn.addrId[k];
 	let addrCall = {};
-	for (let k in bg.addrCall) addrCall[k] = bg.addrCall[k];
-	for (let k in rw.addrCall) addrCall[k] = rw.addrCall[k];
+	for (let k in cn.addrCall) addrCall[k] = cn.addrCall[k];
 
 	for (let k in act) {
 		let p = act[k].p, ts = act[k].ts;
@@ -2701,7 +2900,9 @@ function cmdLive() {
 			id: did,
 			addr: (length(did) && addrMap[did]) ? addrMap[did] : (addrCall[cs] ?? ""),
 			target: r.target,
-			rssi: (r.dir == "TX" && r.rssi != null) ? r.rssi : null, ber: r.ber, dur: r.dur
+			rssi: (r.dir == "TX" && r.rssi != null) ? r.rssi : null, ber: r.ber, dur: r.dur,
+			/* 结束时刻，供缓存命中时判断「刚结束 3 秒」是否已过期 */
+			endTs: epochOf(r.ts) + (r.dur ?? 0)
 		};
 	}
 	/* 这次通联里对端上报的内嵌 GPS（APRS）：解析出坐标、逆地理地址、与我这里的距离 */
@@ -2733,8 +2934,7 @@ function cmdLive() {
 	if (lhIng != null && length(lhIng.mres.fresh)) {
 		let ctx = { id2call: id2call, ids: ids, call2id: {}, addrMap: addrMap, addrCall: addrCall,
 			gpsBase: lg2 ? "radio" : "config", hasMe: hasMe, myLat: myLat, myLon: myLon };
-		for (let k in bg.call2id) ctx.call2id[k] = bg.call2id[k];
-		for (let k in rw.call2id) ctx.call2id[k] = rw.call2id[k];
+		for (let k in cn.call2id) ctx.call2id[k] = cn.call2id[k];
 		let rows = [];
 		for (let r in lhIng.mres.fresh) push(rows, lhRowOf(r, ctx));
 		/* 展示缓存为空（重启后 /tmp 清空）时不能拿这一两条新记录覆盖：
@@ -2766,7 +2966,7 @@ function cmdLive() {
 	}
 	let body = { duplex: duplex, mode: length(modes) ? modes[0] : "DMR", slots: slots,
 		lhSig: qsig, lhOff: qoff, lhLastRec: lhLastRec };
-	shortPut(LIVE_CACHE, body, null);
+	shortPut(LIVE_CACHE, body, file);
 	inFlightDone("live");
 	return body;
 }
@@ -2789,7 +2989,7 @@ function cmdCalGet() {
 		if (trim(FS.readfile("/tmp/dashboard_ui.txt") ?? "") != tag)
 			FS.writefile("/tmp/dashboard_ui.txt", tag + " " + time() + "\n");
 	}
-	let m = ini(INI_DIR + "MMDVM.ini");
+	let m = iniCached(INI_DIR + "MMDVM.ini");
 	let mod = m["Modem"] ?? {}, inf = m["Info"] ?? {};
 	let q = parseQsoSafe();
 	let recs = q.recs;
@@ -3479,9 +3679,13 @@ function cmdFw() {
 		s.phaseAt = time();
 		fwStateWrite(s);
 		/* 延迟 2 秒再刷写，保证接口响应先返回；sysupgrade 默认保留配置。
-		   刷写失败时后台命令释放锁；成功会直接重启，/tmp 上的锁自然消失。 */
-		sh("(sleep 2; sysupgrade " + sq(FW_IMAGE) + "; rm -rf " + sq(lockDir("fwwrite"))
-			+ ") > " + sq(FW_DIR + "/upgrade.log") + " 2>&1 &");
+		   刷写前先停电台服务：镜像 10.4MB 还压在 /tmp，MMDVMHost 又占 62MB，
+		   不停的话刷写阶段可用内存只剩十几 MB。刷写失败时把服务恢复回来。
+		   成功会直接重启，/tmp 上的锁自然消失。 */
+		sh("(sleep 2; /etc/init.d/mmdvmhost stop >/dev/null 2>&1; /etc/init.d/dmrgateway stop >/dev/null 2>&1;"
+			+ " sysupgrade " + sq(FW_IMAGE)
+			+ " || { /etc/init.d/mmdvmhost start >/dev/null 2>&1; /etc/init.d/dmrgateway start >/dev/null 2>&1; };"
+			+ " rm -rf " + sq(lockDir("fwwrite")) + ") > " + sq(FW_DIR + "/upgrade.log") + " 2>&1 &");
 		return out({ ok: true, phase: "installing", version: trim(s.version ?? "") });
 	}
 	return fail("未知操作");
@@ -4454,20 +4658,17 @@ function idsFileInfo(path) {
 	return (st == null) ? { exists: false, size: 0, mtime: 0 }
 		: { exists: true, size: st.size ?? 0, mtime: st.mtime ?? 0 };
 }
-/* 三个同步脚本用 mkdir 锁互斥，锁目录存在即表示正在下载/处理 */
+/* 同步脚本用 mkdir 锁互斥，锁目录存在即表示正在下载/处理 */
 function idsRunning() {
-	return FS.stat("/tmp/mmdvm-ids-sync.lock.d") != null
-		|| FS.stat("/tmp/mmdvm_bg4esi.lock.d") != null
-		|| FS.stat("/tmp/mmdvm_radiowo.lock.d") != null;
+	return FS.stat("/tmp/mmdvm-ids-github.lock.d") != null;
 }
 function cmdIds() {
 	if (method == "POST") {
 		let d = body() ?? {};
 		if (sprintf("%s", d.act ?? "update") != "update") { fail("未知操作"); return; }
 		if (idsRunning()) { out({ ok: true, running: true, message: "呼号库正在更新，请稍候" }); return; }
-		/* 单核设备上并发下载会把 CPU 跑满，这里串行执行：两个中文库先更新
-		   （速度快，马上能看到结果），全球库最后更新（境外线路可能很慢）。 */
-		sh("( /usr/bin/mmdvm-bg4esi-sync; /usr/bin/mmdvm-radiowo-sync; /usr/bin/mmdvm-ids-sync ) >/dev/null 2>&1 &");
+		/* 一次同步同时更新中文库与全球库，避免并发把单核 CPU 跑满 */
+		sh("( /usr/bin/mmdvm-ids-github-sync ) >/dev/null 2>&1 &");
 		out({ ok: true, running: true, message: "已开始更新呼号库" });
 		return;
 	}
@@ -4475,9 +4676,7 @@ function cmdIds() {
 		ok: true,
 		running: idsRunning(),
 		global: idsFileInfo("/etc/mmdvm/dashboard_ids.cache"),
-		lite: idsFileInfo("/etc/mmdvm/DMRIds.lite"),
-		radiowo: idsFileInfo("/etc/mmdvm/radiowo_user.csv"),
-		bg4esi: idsFileInfo("/etc/mmdvm/bg4esi.csv"),
+		cn: idsFileInfo("/etc/mmdvm/ids-cn.csv"),
 	});
 }
 
@@ -4618,6 +4817,11 @@ if (name == "wifi") {
 	}
 } else if (name == "live") {
 	out(cmdLive());
+} else if (name == "cnjob") {
+	/* 仅供本机后台调用：补查中文呼号库，结果写入持久反查缓存。
+	   经 uhttpd 访问时一定带 REMOTE_ADDR，直接拒绝，避免外部反复触发扫库。 */
+	if (length(getenv("REMOTE_ADDR") ?? "")) fail("forbidden");
+	else cmdCnJob();
 } else if (name == "geo") {
 	cmdGeo();
 } else if (name == "calibration") {

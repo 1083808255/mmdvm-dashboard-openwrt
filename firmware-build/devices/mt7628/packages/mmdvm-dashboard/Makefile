@@ -44,24 +44,21 @@ define Package/mmdvm-dashboard/install
 	$(INSTALL_DATA) $(PKG_BUILD_DIR)/www-dash/api/api.uc.src $(1)/www-dash/api/api.uc.src
 	$(foreach e,$(DASH_ENDPOINTS),$(LN) api.uc $(1)/www-dash/api/$(e);)
 	$(INSTALL_DIR) $(1)/usr/bin
-	$(INSTALL_BIN) $(PKG_BUILD_DIR)/usr/bin/mmdvm-ids-sync $(1)/usr/bin/mmdvm-ids-sync
-	$(INSTALL_BIN) $(PKG_BUILD_DIR)/usr/bin/mmdvm-ids-lite $(1)/usr/bin/mmdvm-ids-lite
+	$(INSTALL_BIN) $(PKG_BUILD_DIR)/usr/bin/mmdvm-ids-github-sync $(1)/usr/bin/mmdvm-ids-github-sync
 	$(INSTALL_BIN) $(PKG_BUILD_DIR)/usr/bin/mmdvm-net-wait $(1)/usr/bin/mmdvm-net-wait
-	$(INSTALL_BIN) $(PKG_BUILD_DIR)/usr/bin/mmdvm-radiowo-sync $(1)/usr/bin/mmdvm-radiowo-sync
-	$(INSTALL_BIN) $(PKG_BUILD_DIR)/usr/bin/mmdvm-bg4esi-sync $(1)/usr/bin/mmdvm-bg4esi-sync
 	$(INSTALL_BIN) $(PKG_BUILD_DIR)/usr/bin/mmdvm-log-clean $(1)/usr/bin/mmdvm-log-clean
 	$(INSTALL_BIN) $(PKG_BUILD_DIR)/usr/bin/mmdvm-luci $(1)/usr/bin/mmdvm-luci
 	$(INSTALL_BIN) $(PKG_BUILD_DIR)/usr/bin/mmdvm-dashboard-bc-guard $(1)/usr/bin/mmdvm-dashboard-bc-guard
 	$(INSTALL_BIN) $(PKG_BUILD_DIR)/usr/bin/mmdvm-wifi-select $(1)/usr/bin/mmdvm-wifi-select
+	$(INSTALL_BIN) $(PKG_BUILD_DIR)/usr/bin/mmdvm-boardinfo $(1)/usr/bin/mmdvm-boardinfo
 	$(INSTALL_DIR) $(1)/etc/init.d
-	$(INSTALL_BIN) $(PKG_BUILD_DIR)/etc/init.d/mmdvm-radiowo $(1)/etc/init.d/mmdvm-radiowo
-	$(INSTALL_BIN) $(PKG_BUILD_DIR)/etc/init.d/mmdvm-bg4esi $(1)/etc/init.d/mmdvm-bg4esi
 	$(INSTALL_BIN) $(PKG_BUILD_DIR)/etc/init.d/mmdvm-ids $(1)/etc/init.d/mmdvm-ids
 	$(INSTALL_BIN) $(PKG_BUILD_DIR)/etc/init.d/mmdvm-ch341 $(1)/etc/init.d/mmdvm-ch341
 	$(INSTALL_BIN) $(PKG_BUILD_DIR)/etc/init.d/mmdvm-wifi-guard $(1)/etc/init.d/mmdvm-wifi-guard
 	$(INSTALL_DIR) $(1)/etc/uci-defaults
 	$(INSTALL_BIN) $(PKG_BUILD_DIR)/etc/uci-defaults/84-mmdvm-rootpass $(1)/etc/uci-defaults/84-mmdvm-rootpass
 	$(INSTALL_BIN) $(PKG_BUILD_DIR)/etc/uci-defaults/85-mmdvm-wifi-base $(1)/etc/uci-defaults/85-mmdvm-wifi-base
+	$(INSTALL_BIN) $(PKG_BUILD_DIR)/etc/uci-defaults/87-mmdvm-sysupgrade-keep $(1)/etc/uci-defaults/87-mmdvm-sysupgrade-keep
 	$(INSTALL_BIN) $(PKG_BUILD_DIR)/etc/uci-defaults/88-mmdvm-firewall-forward $(1)/etc/uci-defaults/88-mmdvm-firewall-forward
 	$(INSTALL_BIN) $(PKG_BUILD_DIR)/etc/uci-defaults/89-mmdvm-dashboard-bc $(1)/etc/uci-defaults/89-mmdvm-dashboard-bc
 	$(INSTALL_BIN) $(PKG_BUILD_DIR)/etc/uci-defaults/90-mmdvm-dashboard $(1)/etc/uci-defaults/90-mmdvm-dashboard
@@ -73,7 +70,7 @@ define Package/mmdvm-dashboard/install
 	$(INSTALL_BIN) $(PKG_BUILD_DIR)/etc/uci-defaults/96-mmdvm-defaults $(1)/etc/uci-defaults/96-mmdvm-defaults
 	$(INSTALL_BIN) $(PKG_BUILD_DIR)/etc/uci-defaults/97-mmdvm-ids-sync $(1)/etc/uci-defaults/97-mmdvm-ids-sync
 	$(INSTALL_BIN) $(PKG_BUILD_DIR)/etc/uci-defaults/98-mmdvm-cn-sync $(1)/etc/uci-defaults/98-mmdvm-cn-sync
-	$(INSTALL_BIN) $(PKG_BUILD_DIR)/etc/uci-defaults/99-mmdvm-ids-lite $(1)/etc/uci-defaults/99-mmdvm-ids-lite
+	$(INSTALL_BIN) $(PKG_BUILD_DIR)/etc/uci-defaults/99-mmdvm-host-ids $(1)/etc/uci-defaults/99-mmdvm-host-ids
 	$(INSTALL_DIR) $(1)/etc/hotplug.d/net
 	$(INSTALL_BIN) $(PKG_BUILD_DIR)/etc/hotplug.d/net/40-mmdvm-4g $(1)/etc/hotplug.d/net/40-mmdvm-4g
 endef

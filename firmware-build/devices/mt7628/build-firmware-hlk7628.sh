@@ -94,8 +94,8 @@ printf '%s\n' "$FWV" > "$WORKDIR/files/etc/mmdvm/fw.version"
 
 # 整机 OTA（sysupgrade）保留用户配置：仪表盘设置（含 BM API Key）、
 # 实时语音与 OTA 源配置、两台服务的 ini；可重建的缓存与固件资源不保留
-# 呼号库必须保留：重新下载 17MB + iconv + awk 在 7628 单核上要十几分钟，
-# 期间 CPU 跑满，升级后第一次开机就像卡死（实测 load 3.5、awk 占 75%）。
+# 呼号库必须保留：中文库 + 全球 cache + 呼号索引合计约 10.4MB，升级后首次开机要重新下载，
+# 期间占用单核与带宽，保留可让升级后立刻可用。
 mkdir -p "$WORKDIR/files/etc"
 cat > "$WORKDIR/files/etc/sysupgrade.conf" <<'SYSKEEP'
 ## 整机 OTA 升级时保留的用户配置
@@ -104,11 +104,10 @@ cat > "$WORKDIR/files/etc/sysupgrade.conf" <<'SYSKEEP'
 /etc/mmdvm/dashboard-ota.json
 /etc/mmdvm/MMDVM.ini
 /etc/mmdvm/DMRGateway.ini
-## 呼号库（约 6MB）：重建代价极高，保留
+## 呼号库（约 10.4MB）：重建代价极高，保留
 /etc/mmdvm/dashboard_ids.cache
-/etc/mmdvm/DMRIds.lite
-/etc/mmdvm/bg4esi.csv
-/etc/mmdvm/radiowo_user.csv
+/etc/mmdvm/dashboard_ids_by_call
+/etc/mmdvm/ids-cn.csv
 SYSKEEP
 
 echo "==> 应用 DTS"

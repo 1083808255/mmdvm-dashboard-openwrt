@@ -1,0 +1,15 @@
+#!/bin/sh
+# MMDVMHost 的 ID 库直接共用 dashboard_ids.cache（ID<TAB>呼号，约 32 万行）：
+# 与仪表盘同一份文件，不再生成 DMRIds.lite。
+# 全量 DMRIds.dat 展开约占 58MB 堆，98MB 内存的设备会持续换页。
+INI=/etc/mmdvm/MMDVM.ini
+if [ -f "$INI" ]; then
+	sed -i '/^\[DMR Id Lookup\]/,/^\[/ s|^File=.*|File=/etc/mmdvm/dashboard_ids.cache|; /^\[DMR Id Lookup\]/,/^\[/ s|^Time=.*|Time=1|' "$INI"
+fi
+
+# 清理旧版每小时生成精简库的 cron 与残留文件
+CRON=/etc/crontabs/root
+[ -f "$CRON" ] && sed -i '\|/usr/bin/mmdvm-ids-lite|d' "$CRON" 2>/dev/null
+rm -f /etc/mmdvm/DMRIds.lite
+/etc/init.d/cron restart >/dev/null 2>&1
+exit 0

@@ -1,10 +1,18 @@
 #!/bin/sh
-# 安装中文呼号库每日同步任务：03:17 BG4ESI（46 开头）、03:23 radiowo（86 开头）
+# 呼号库统一从 GitHub 预合并 Release 同步：每天 02:50。
+# 同时清理旧版按来源分别同步的 cron 与 init 服务。
 CRON=/etc/crontabs/root
-BG='17 3 * * * /usr/bin/mmdvm-bg4esi-sync >/dev/null 2>&1'
-RW='23 3 * * * /usr/bin/mmdvm-radiowo-sync >/dev/null 2>&1'
 mkdir -p /etc/crontabs
-grep -qF "$BG" "$CRON" 2>/dev/null || echo "$BG" >> "$CRON"
-grep -qF "$RW" "$CRON" 2>/dev/null || echo "$RW" >> "$CRON"
+[ -f "$CRON" ] || : > "$CRON"
+# 旧任务：全球库 03:37、中文库 03:17、地址库 03:23、精简库每小时
+sed -i '\|/usr/bin/mmdvm-ids-sync|d; \|/usr/bin/mmdvm-ids-lite|d; \|/usr/bin/mmdvm-bg4esi-sync|d; \|/usr/bin/mmdvm-radiowo-sync|d; \|mmdvm-ids-github-sync|d' "$CRON" 2>/dev/null
+LINE='50 2 * * * /usr/bin/mmdvm-ids-github-sync >/dev/null 2>&1'
+grep -qF "$LINE" "$CRON" 2>/dev/null || echo "$LINE" >> "$CRON"
+# 旧 init 服务停用（新镜像不再包含这些脚本）
+for s in mmdvm-bg4esi mmdvm-radiowo; do
+	[ -x "/etc/init.d/$s" ] || continue
+	"/etc/init.d/$s" stop >/dev/null 2>&1
+	"/etc/init.d/$s" disable >/dev/null 2>&1
+done
 /etc/init.d/cron restart >/dev/null 2>&1
 exit 0

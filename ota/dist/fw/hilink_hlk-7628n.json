@@ -1,10 +1,10 @@
 {
-    "version":  "V0.677",
-    "versionName":  "V0.677",
+    "version":  "V0.688",
+    "versionName":  "V0.688",
     "board":  "hilink,hlk-7628n",
     "target":  "ramips/mt76x8",
-    "url":  "https://gitee.com/xyinmaster/mmdvm-openwrt-ota/releases/download/fw-V0.677/7628-V0.677-squashfs-sysupgrade.bin",
-    "sha256":  "c919af14e96b30372f7487ae3b8fc061623f7d41eb53826d1e64aadb591fc5eb",
+    "url":  "https://gitee.com/xyinmaster/mmdvm-openwrt-ota/releases/download/fw-V0.688/7628-V0.688-squashfs-sysupgrade.bin",
+    "sha256":  "cd6d2484e3a87b155820438bff4503633a1e953d68b22f1db8f7a7fa5429d59e",
     "size":  10421029,
-    "notes":  "V0.677（HLK-7628N 整机固件）\n\n1. 首次开机呼号库下载改为「等互联网真正可用 + 10 分钟」后执行：\n   新增 /usr/bin/mmdvm-net-wait（有默认路由且能 ping 通 223.5.5.5 才算联网，最多等 30 分钟），\n   mmdvm-ids / mmdvm-bg4esi / mmdvm-radiowo 在联网后分别等 600/660/690 秒再 nice -n 19 同步。\n   修复原 20/80/90 秒固定延时在 WiFi/DHCP 未就绪时必然全部失败的问题；失败不重试，交给每日 cron。\n\n2. 电台信息页新增呼号库版本显示与「更新」按钮：\n   新增 /api/ids 接口，GET 返回四份呼号库（dashboard_ids.cache / DMRIds.lite / bg4esi.csv / radiowo_user.csv）\n   的 exists/size/mtime 与 running 状态；POST 后台串行执行 bg4esi → radiowo → ids。\n\n3. 内置仪表盘 V0.679：api.uc 173,133 字节，含 /api/ids 与 DMRIds.dat 兜底（刷机窗口也能显示呼号）。\n\n4. 整机 OTA 继续保留呼号库与全部用户配置（dashboard.json / livecfg.json / dashboard-ota.json / MMDVM.ini / DMRGateway.ini）。"
+    "notes":  "1. 实时通联先显示 ID，呼号随后自动补全，不用再等\n2. 实时页与通联记录接口响应更快，CPU 占用明显下降\n3. 刚结束的通话保留时间由 8 秒改为 3 秒\n4. 呼号库方案与配置不变"
 }

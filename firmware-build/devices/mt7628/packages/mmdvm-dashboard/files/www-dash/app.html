@@ -679,6 +679,17 @@ select.inp{appearance:auto;-webkit-appearance:auto}
 @media (min-width:861px){ .radio-nets{display:none} }
 /* 电台信息：电脑版呼号与 ID、收发频率各合并为一行 */
 #view-radio .r-pc{display:none}
+/* 呼号库一行：版本内容左移 25px，更新按钮紧随内容右侧 */
+.ids-cell{display:flex;align-items:center;gap:10px;min-width:0}
+.ids-cell #radio-ids-ver{flex:0 0 auto;margin-left:-25px}
+.ids-cell #radio-ids-btn{flex:none}
+/* 手机版：「更新中…」状态独占一行，显示在版本与更新按钮下方 */
+@media (max-width:860px){
+  .ids-cell{flex-wrap:wrap;row-gap:4px}
+  .ids-cell #radio-ids-ver{font-size:12px;line-height:1.45}
+  .ids-cell #radio-ids-state{flex:0 0 100%;margin-left:-25px;font-size:12px}
+  .ids-cell #radio-ids-state:empty{display:none}
+}
 @media (min-width:861px){
   #view-radio .r-mobile{display:none}
   #view-radio .r-pc{display:table-row}
@@ -1140,11 +1151,15 @@ th{font-size:12px}
   #view-system .stat .v{font-size:17px }
   #view-system .sys-meters{gap:14px }
   #view-system .sys-meter{min-width:96px }
-  /* 手机版：进入路由配置不换行、不压缩；空间不足时压缩其余按钮的字号与内边距 */
-  #view-system .sys-ops{flex-wrap:wrap ;gap:6px }
-  #view-system .sys-ops > .btn{flex:1 1 0 ;min-width:0 ;justify-content:center ;width:auto ;height:36px ;padding:0 8px ;font-size:12px }
-  #view-system #sys-luci{flex:0 0 auto ;white-space:nowrap }
-  #view-system #sys-lhclear{flex:1 1 100% ;order:3 }
+  /* 手机版系统操作按钮：第一行「清除缓存 + 修改密码」，第二行「路由配置 + 导出诊断 + 重启设备」，
+     用 6 列网格切分，按钮按格子自适应填满，不依赖内容宽度 */
+  #view-system .sys-ops{display:grid !important ;grid-template-columns:repeat(6,minmax(0,1fr)) ;gap:6px !important }
+  #view-system .sys-ops > .btn{min-width:0 ;width:100% ;justify-content:center ;height:36px ;padding:0 8px ;font-size:12px ;white-space:nowrap }
+  #view-system #sys-lhclear{grid-column:1/span 3 ;grid-row:1 }
+  #view-system #dashpass-open{grid-column:4/span 3 ;grid-row:1 }
+  #view-system #sys-luci{grid-column:1/span 2 ;grid-row:2 }
+  #view-system #sys-diag{grid-column:3/span 2 ;grid-row:2 }
+  #view-system #sys-reboot{grid-column:5/span 2 ;grid-row:2 }
 
   /* === 窄屏手机（≤600px）—— 系统信息堆叠 === */
   @media (max-width:600px){
@@ -1170,7 +1185,6 @@ th{font-size:12px}
     #view-system .stat .v{font-size:18px }
     #view-system .bar{height:5px ;margin-top:7px }
     #view-system .card > p{font-size:13px }
-    #view-system #sys-reboot{padding:11px ;font-size:15px }
   }
 
   /* === 基本信息：手机版 3 行完美对齐 === */
@@ -3761,7 +3775,7 @@ async function renderRadio(){
     ['热点板类型', (m.modemType ? esc(m.modemType) + (m.modemFirmware ? ' v' + esc(m.modemFirmware) : '') : '—')],
     ['MMDVM 固件', `<span id="radio-fw-ver">读取中…</span><button class="btn sm" id="radio-fw-btn" type="button" style="margin-left:10px">更新</button><span id="radio-fw-state" style="margin-left:8px;font-size:13px"></span>`],
     ['Dashboard 版本', `<span id="radio-ota-ver">${esc(dashVer())}</span><button class="btn sm" id="radio-ota-btn" type="button" style="margin-left:10px">更新</button><span id="radio-ota-state" style="margin-left:8px;font-size:13px"></span>`],
-    ['呼号库', `<span id="radio-ids-ver">读取中…</span><button class="btn sm" id="radio-ids-btn" type="button" style="margin-left:10px">更新</button><span id="radio-ids-state" style="margin-left:8px;font-size:13px"></span>`],
+    ['呼号库', `<span class="ids-cell"><span id="radio-ids-ver">读取中…</span><button class="btn sm" id="radio-ids-btn" type="button">更新</button><span id="radio-ids-state" style="font-size:12px"></span></span>`],
   ];
   $('#radio-table').innerHTML = rows.map(([k,v,cls])=>`<tr${cls?` class="${cls}"`:''}><td>${k}</td><td class="mono">${v}</td></tr>`).join('');
   const otaBtn = $('#radio-ota-btn');
@@ -3826,12 +3840,11 @@ function radioIdsRender(j){
   if(!ver) return false;
   if(!j || j.ok === false){ ver.textContent = '读取失败'; return false; }
   const g = (j.global && j.global.exists) ? idsStamp(j.global.mtime) : '';
-  /* 中文库 = radiowo（地址）+ BG4ESI（46 开头呼号），显示两者中较新的时间 */
-  const cn = Math.max(
-    (j.radiowo && j.radiowo.exists) ? (j.radiowo.mtime || 0) : 0,
-    (j.bg4esi && j.bg4esi.exists) ? (j.bg4esi.mtime || 0) : 0);
+  /* 中文库 = ids-cn.csv（BH4GYL/ESI/radiowo 已合并） */
+  const cn = (j.cn && j.cn.exists) ? (j.cn.mtime || 0) : 0;
+  /* 全球库与中文库分两行显示，窄屏不挤在一起 */
   ver.innerHTML = '全球 ' + (g ? esc(g) : '<span style="color:var(--amber)">未下载</span>')
-    + ' · 中文 ' + (cn ? esc(idsStamp(cn)) : '<span style="color:var(--amber)">未下载</span>');
+    + '<br>中文 ' + (cn ? esc(idsStamp(cn)) : '<span style="color:var(--amber)">未下载</span>');
   if(b) b.disabled = !!j.running;
   if(st){
     st.textContent = j.running ? '更新中…' : '';
@@ -5211,9 +5224,12 @@ const RW_HELP = {
 const GW_HOST_PRESETS = [
   ['BrandMeister 4501', '4501.master.brandmeister.network'],
   ['BrandMeister 4602', '4602.master.brandmeister.network'],
-  ['CN8600', 'mastra.radiowo.com'],
-  ['CN8601', '8600.radiowo.com'],
-  ['CN8602', '8602.radiowo.com']
+  ['BrandMeister 2503', '2503.master.brandmeister.network'],
+  ['BrandMeister 2081', '2081.master.brandmeister.network'],
+  ['BrandMeister 2721', '2721.master.brandmeister.network'],
+  ['CDN8600', 'mastra.radiowo.com'],
+  ['CDN8601', '8600.radiowo.com'],
+  ['CDN8602', '8602.radiowo.com']
 ];
 async function loadGwDmrIds(name){
   gwDmrIds = [];
@@ -6438,7 +6454,7 @@ function renderSlot(n, s, mode){
   const badge = $('#slot'+n+'-badge'), dir = $('#slot'+n+'-dir');
   $('#slot'+n+'-metrics').style.display = active ? '' : 'none';
   if(active){
-    /* 已结束的通话保留 8 秒供查看，用灰色徽标标出「已结束」 */
+    /* 已结束的通话保留 3 秒供查看，用灰色徽标标出「已结束」 */
     if(s.ended){
       badge.className = 'badge off';
       dir.textContent = (s.state==='TX' ? '发射' : '接收') + ' 已结束';

@@ -54,6 +54,10 @@ start_service() {
 	procd_set_param stderr 1
 	procd_set_param file "$config"
 	procd_close_instance
+
+	# 启动横幅（Host 版本 / 板型固件）只在启动瞬间打印一次且只进 logd，
+	# 由仪表盘的脚本抢在 D 级日志冲出环形缓冲前抓取，固化为本次开机的常量
+	[ -x /usr/bin/mmdvm-boardinfo ] && /usr/bin/mmdvm-boardinfo >/dev/null 2>&1 &
 }
 
 service_triggers() {

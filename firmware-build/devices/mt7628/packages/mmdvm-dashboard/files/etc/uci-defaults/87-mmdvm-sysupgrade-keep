@@ -1,0 +1,19 @@
+#!/bin/sh
+# /etc/sysupgrade.conf 是 base-files 的 conffile，整机 OTA 时会用设备上的旧内容
+# 覆盖镜像里的新版本，新加入的保留项在升级时不会生效（呼号索引等会被丢弃）。
+# 这里在升级后首次开机补齐缺失项，幂等，已存在则跳过。
+CONF=/etc/sysupgrade.conf
+[ -f "$CONF" ] || : > "$CONF"
+for p in \
+	/etc/mmdvm/dashboard.json \
+	/etc/mmdvm/livecfg.json \
+	/etc/mmdvm/dashboard-ota.json \
+	/etc/mmdvm/MMDVM.ini \
+	/etc/mmdvm/DMRGateway.ini \
+	/etc/mmdvm/dashboard_ids.cache \
+	/etc/mmdvm/dashboard_ids_by_call \
+	/etc/mmdvm/ids-cn.csv
+do
+	grep -qxF "$p" "$CONF" || echo "$p" >> "$CONF"
+done
+exit 0
