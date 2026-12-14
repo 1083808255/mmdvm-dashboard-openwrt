@@ -48,6 +48,13 @@ char mux[100];
 char mmdvmPort[100];
 char nextionPort[100];
 char nextionDriverLink[100];
+
+/* 第二个虚拟串口：给仪表盘用。
+   两个虚拟串口写进来的 Nextion 指令都由本程序转给屏幕，
+   屏幕回传的按键事件只回给 MMDVMHost 那一路（fd1），仪表盘那一路只写不读。 */
+char muxB[100];
+char dashPort[100];
+char dashboardLink[100];
 char configFile1[200],configFile2[200];
 char datafiledir[500];
 char groupsFile[100],usersFile[100];
@@ -72,6 +79,8 @@ int nmbr_groups, nmbr_users;
 
 int signal_action = 0;
 int fd1,fd2;
+/* 仪表盘虚拟串口的主端 fd，-1 表示没有启用 */
+int fd1b=-1;
 int display_TXsock;
 int display_RXsock;
 struct addrinfo* display_addr;
@@ -103,6 +112,12 @@ char sockRXbuffertemp[1024];
    否则分块握手永远等不到应答。 */
 unsigned char RAWRXbuffer[2048];
 int RAWRXtail=0;
+
+/* 上下行标识字符。上行（屏幕 -> 仪表盘）每帧以它开头，仪表盘据此确认数据来源。
+   0x01 不是合法的 Nextion 指令起始字符，屏幕不会误解。 */
+#define DASH_MARK      "\x01@D"
+#define DASH_MARK_LEN  3
+#define DASH_MARK_CH   0x01
 
 int open_nextion_serial_port(char* devicename, long BAUD);
 
@@ -354,10 +369,69 @@ void updateDisplay(void) {
 }
 
 
+/* 处理从仪表盘虚拟串口读到的数据。
+   按 FF FF FF 结尾切出完整指令，逐条转给屏幕。
+   仪表盘写入时可以带 "\x01@D" 前缀，收指令前先剥掉它。
+   不完整的尾巴丢弃：仪表盘每次写入都是完整指令，跨读取的碎片没有意义。 */
+static void dashFeed(char *buf, int len)
+{
+    int pos=0;
+
+    while (pos<len) {
+        int i, end=-1;
+        char *cmd;
+
+        for (i=pos; i+2<len; i++) {
+            if ((unsigned char)buf[i]==0xFF && (unsigned char)buf[i+1]==0xFF && (unsigned char)buf[i+2]==0xFF) {
+                end=i;
+                break;
+            }
+        }
+        if (end<0) {
+            writelog(LOG_DEBUG,"Dashboard: incomplete command, %d bytes dropped",len-pos);
+            return;
+        }
+
+        buf[end]=0;
+        cmd=buf+pos;
+        if (((end-pos)>=DASH_MARK_LEN) && (memcmp(cmd,DASH_MARK,DASH_MARK_LEN)==0))
+            cmd+=DASH_MARK_LEN;
+        if (*cmd) sendCommand(cmd);
+        pos=end+3;
+        /* Nextion 指令通常跟一个 0xFF 结尾字节，跳过它 */
+        if (pos<len && (unsigned char)buf[pos]==0xFF) pos++;
+    }
+}
+
+
 void handleButton(int received) {
     char code, text[150],info[100], *cmd;
     int response,resNmbr, ok;
     FILE *ls;
+
+    /* 屏幕回传的数据全部直发给仪表盘。
+       MMDVMHost 的 Nextion 驱动是只写不读的（Nextion.cpp 没有任何 read()），
+       所以屏幕回传对 MMDVMHost 没有任何用处，转发给仪表盘不会影响它。
+       屏幕上的按键、触摸、配置页变更都从这里出去。
+       注意：MMDVMHost 启动时会发 bkcmd=0 关掉屏幕主动上报，
+       main() 在开了仪表盘串口时会补发 bkcmd=3 重新打开。
+       这里不 return，原版按键处理照常执行。 */
+    if ((fd1b>=0) && (received>0)) {
+        unsigned char out[160];
+        int n=0, i, wr;
+
+        out[n++]=DASH_MARK_CH;          /* 上行标识，仪表盘据此区分来源 */
+        for (i=0; (i<received) && (n<156); i++)
+            out[n++]=RXbuffer[i];
+        out[n++]=0xFF; out[n++]=0xFF; out[n++]=0xFF;
+
+        wr=write(fd1b,out,n);
+        if (wr<0) {
+            /* pty 写满时是非阻塞的，EAGAIN 只是仪表盘没来得及读，不算错误 */
+            if (errno!=EAGAIN)
+                writelog(LOG_ERR,"Cannot write to dashboard pty (%s)",strerror(errno));
+        }
+    }
 
     response=0;
     if (received>1) {
@@ -744,6 +818,10 @@ static void terminate(int sig)
     close(fd1);
     close(fd2);
     unlink(nextionDriverLink);
+    if (fd1b>=0) {
+        close(fd1b);
+        unlink(dashboardLink);
+    }
     exit(0);
 }
 
@@ -915,6 +993,28 @@ int main(int argc, char *argv[])
     ok=symlink(mmdvmPort, nextionDriverLink);
     if (ok!=0) { writelog(LOG_ERR,"Link %s could not be created (%d). Exiting.",nextionDriverLink,ok); exit(EXIT_FAILURE); }
 
+    /* 第二个虚拟串口：仪表盘的写入通道。
+       只在配置文件里给了 DashboardLink 时才创建，没给就保持原版行为。 */
+    if (strlen(dashboardLink)>0) {
+        fd1b=ptym_open(muxB,dashPort,sizeof(muxB));
+        if (fd1b<0) {
+            writelog(LOG_ERR,"Cannot create the dashboard pty (%d). Continuing without it.",fd1b);
+            fd1b=-1;
+        } else {
+            unlink(dashboardLink);
+            ok=symlink(dashPort, dashboardLink);
+            if (ok!=0) {
+                writelog(LOG_ERR,"Link %s could not be created (%d). Continuing without it.",dashboardLink,ok);
+                close(fd1b);
+                fd1b=-1;
+            } else {
+                /* 非阻塞：主循环每轮只取当前可读的部分，取不到就立刻返回，
+                   不能让它把整个主循环堵住。 */
+                fcntl(fd1b,F_SETFL,fcntl(fd1b,F_GETFL,0)|O_NONBLOCK);
+            }
+        }
+    }
+
     if (fd2>=0) {
         writelog(2," %s (=%s) <=> %s",nextionDriverLink,mmdvmPort,nextionPort);
     } else {
@@ -925,6 +1025,7 @@ int main(int argc, char *argv[])
             exit(EXIT_FAILURE); 
         }
     }
+    if (fd1b>=0) writelog(2," %s (=%s) <=> dashboard",dashboardLink,dashPort);
 
     if (strlen(datafiledir)<3) {
         ssize_t len;
@@ -974,6 +1075,15 @@ int main(int argc, char *argv[])
     sendCommand(TXbuffer);
     sendCommand("thup=1");
 
+    /* 开了仪表盘串口就把屏幕的主动上报重新打开（bkcmd=3：返回所有事件）。
+       MMDVMHost 的 Nextion 驱动只写不读，它发 bkcmd=0 只是习惯动作，
+       屏幕不回报文对它没有任何影响；而仪表盘要靠这些事件才能感知
+       用户在屏幕上的按键和配置页操作。 */
+    if (fd1b>=0) {
+        sendCommand("bkcmd=3");
+        writelog(LOG_NOTICE,"Screen events enabled for the dashboard (bkcmd=3)");
+    }
+
 
     start=0;
     netIsActive[0]=0;
@@ -1010,7 +1120,36 @@ int main(int argc, char *argv[])
     while(1)
     {
         if (start>SERBUFSIZE) start=0;
-        r = read (fd1,&buffer[start],SERBUFSIZE);
+
+        /* 仪表盘那一路：每轮开头非阻塞地全部收干，再继续走原版的阻塞读。
+           这里绝不能 continue 跳过下面的 talkToNextion()，否则屏幕回传
+           和 MMDVMHost 的透传帧都会堆积，表现为整条链路卡死。 */
+        if (fd1b>=0) {
+            int drained=0;
+            while (drained<8) {
+                char dbuf[SERBUFSIZE+1];
+                int dr=read(fd1b,dbuf,SERBUFSIZE);
+                if (dr<=0) break;
+                drained++;
+                dbuf[dr]=0;
+                dashFeed(dbuf,dr);
+            }
+        }
+
+        /* 只等 MMDVMHost 那一路，最多 20ms。
+           超时也继续往下走，保证仪表盘数据和空闲节拍都不会被饿死。 */
+        {
+            fd_set rfd;
+            struct timeval tv;
+            FD_ZERO(&rfd);
+            FD_SET(fd1,&rfd);
+            tv.tv_sec=0; tv.tv_usec=20000;
+            if (select(fd1+1,&rfd,NULL,NULL,&tv)<=0) {
+                r=0;
+            } else {
+                r = read (fd1,&buffer[start],SERBUFSIZE);
+            }
+        }
         if ((r>0)&&(inhibit)) {
             writelog(LOG_DEBUG,"Inhibit %d: dropping %d bytes from host",inhibit,r);
             r=0;
@@ -1045,5 +1184,9 @@ int main(int argc, char *argv[])
     close(fd1);
     close(fd2);
     unlink(nextionDriverLink);
+    if (fd1b>=0) {
+        close(fd1b);
+        unlink(dashboardLink);
+    }
     return EXIT_SUCCESS;
 }

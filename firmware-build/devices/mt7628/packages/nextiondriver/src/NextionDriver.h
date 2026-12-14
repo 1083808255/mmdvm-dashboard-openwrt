@@ -98,6 +98,7 @@ extern int transparentIsEnabled,sendFrameType;
 extern char datafiledir[500];
 
 extern char nextionDriverLink[100];
+extern char dashboardLink[100];
 extern int verbose, screenLayout;
 extern char OSname[100],PIname[100];
 

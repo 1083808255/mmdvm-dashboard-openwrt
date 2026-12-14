@@ -177,6 +177,8 @@ void initConfig(void) {
     int i;
 
     strcpy(nextionDriverLink,NEXTIONDRIVERLINK);
+    /* 第二个虚拟串口默认不启用，保持原版行为；配置文件里写了 DashboardLink 才创建 */
+    dashboardLink[0]=0;
     strcpy(nextionPort,NEXTIONPORT);
     strcpy(configFile1,CONFIGFILE);
     strcpy(configFile2,"");
@@ -308,6 +310,12 @@ int readConfig(int filenr) {
             if (strcmp(key, "Port") == 0) {
                 strcpy(nextionDriverLink,value);
                 writelog(LOG_NOTICE,"Found Virtual Port [%s]",nextionDriverLink);
+                found++;
+            }
+            /* 第二个虚拟串口，给仪表盘用。留空表示不创建。 */
+            if (strcmp(key, "DashboardLink") == 0) {
+                strcpy(dashboardLink,value);
+                writelog(LOG_NOTICE,"Found Dashboard Virtual Port [%s]",dashboardLink);
                 found++;
             }
             if (strcmp(key, "ScreenLayout") == 0) {
