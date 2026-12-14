@@ -1,0 +1,6 @@
+#!/bin/sh
+# 开机后确保呼号库存在；已有文件则跳过。呼号库由 98-mmdvm-cn-sync 统一调度。
+[ -x /etc/init.d/mmdvm-ids ] && /etc/init.d/mmdvm-ids enable >/dev/null 2>&1
+[ -x /etc/init.d/mmdvm-ch341 ] && /etc/init.d/mmdvm-ch341 enable >/dev/null 2>&1
+/etc/init.d/cron restart >/dev/null 2>&1
+exit 0

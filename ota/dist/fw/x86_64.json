@@ -1,0 +1,9 @@
+{
+    "version":  "V0.671",
+    "versionName":  "V0.671",
+    "target":  "x86/64",
+    "url":  "https://gitee.com/xyinmaster/mmdvm-openwrt-ota/releases/download/fw-V0.671/openwrt-x86-64-generic-squashfs-combined.img.gz",
+    "sha256":  "c3238bbae7bc6313de4169b93c22f6f3434a95c95552b824089b6986045e8e27",
+    "size":  19920538,
+    "notes":  "x86/64 整机固件 V0.671：修复仪表盘 API 瘫痪（表象为死机/页面转圈）。bc-guard 不再把 ucode 编译产物覆盖 api.uc，改为由 uhttpd 直接解释执行；新增产物体积校验与字节码识别，仅在线文件异常时从源码副本恢复，且禁止用残片覆盖源码副本。内置仪表盘 V0.689。整机升级保留配置。"
+}

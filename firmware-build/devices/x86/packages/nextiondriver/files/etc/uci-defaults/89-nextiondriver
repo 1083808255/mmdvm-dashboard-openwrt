@@ -1,0 +1,7 @@
+#!/bin/sh
+# 首次启动启用 NextionDriver 服务。
+# 服务本身会检查 MMDVM.ini：只有 Display=Nextion 且配置了 [NextionDriver] Port
+# 才真正启动，所以对使用 OLED 的机器无影响。
+[ -x /usr/sbin/NextionDriver ] || exit 0
+/etc/init.d/nextiondriver enable
+exit 0

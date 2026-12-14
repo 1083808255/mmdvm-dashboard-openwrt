@@ -1,0 +1,24 @@
+#!/bin/sh
+# LuCI / SSH 的 root 默认密码：仅在 root 尚未设置密码时写入 passw0rd。
+# 仪表盘菜单密码独立保存在 /etc/mmdvm/dashboard-auth.json（默认 password），与此无关。
+#
+# 本固件的 busybox 未启用 chpasswd / mkpasswd（CONFIG_BUSYBOX_DEFAULT_CHPASSWD 未开），
+# `echo root:xxx | chpasswd` 会静默失败（chpasswd: not found），首次开机后 root 仍是
+# 空密码，LuCI 只能用空密码登录。这里直接写入 MD5 哈希（busybox 默认算法为 md5）。
+SHADOW=/etc/shadow
+# passw0rd 的 MD5 哈希，salt=mmdvm68
+HASH='$1$mmdvm68$TyrRAelEcOS7OUGoIK4uh0'
+
+[ -f "$SHADOW" ] || exit 0
+# 已有非空、非锁定密码则不动（用户改过密码就不再覆盖）
+grep -q '^root:[^:!*]' "$SHADOW" 2>/dev/null && exit 0
+
+# 同时写第 3 字段（lastchg），与 passwd 命令的产物格式一致，避免被判为密码过期
+DAYS=$(( $(date +%s) / 86400 ))
+if grep -q '^root:' "$SHADOW"; then
+	sed -i 's|^root:[^:]*:[^:]*:|root:'"$HASH"':'"$DAYS"':|' "$SHADOW" || exit 0
+else
+	echo "root:$HASH:$DAYS:0:99999:7:::" >> "$SHADOW"
+fi
+
+exit 0

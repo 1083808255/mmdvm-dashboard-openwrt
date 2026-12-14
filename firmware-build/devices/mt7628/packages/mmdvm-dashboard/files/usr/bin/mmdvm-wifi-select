@@ -1,0 +1,117 @@
+#!/bin/sh
+# AX5 多 STA 择优：从已保存 profile 中选信号最强且可扫描到的 WiFi 连接
+# 由 /etc/init.d/mmdvm-wifi-guard 周期调用
+# 扫描缓存 /tmp/mmdvm-wifi-scan.tsv 每行：rank(3000-signal)<TAB>band<TAB>ssid
+[ -f /etc/config/mmdvmwifi ] || exit 0
+scan=/tmp/mmdvm-wifi-scan.tsv
+[ -f "$scan" ] || exit 0
+
+# rank=3000-signal，rank 越小信号越强；-75dBm 对应 rank<=3075
+# 按信号从强到弱遍历，取第一个“已保存”的候选，避免被更强的未保存网络挡住
+candidates=$(sort -k1,1n "$scan" 2>/dev/null | awk -F'\t' '$1 <= 3075 { print }')
+[ -n "$candidates" ] || exit 0
+
+# 当前已连接的 SSID
+cur=$(uci -q get wireless.mmdvm_sta.ssid)
+
+best=""; key=""; band=""; best_rank=""; cur_rank=""
+while IFS="$(printf '\t')" read -r rank scanband ssid; do
+	[ -n "$ssid" ] || continue
+	[ "$rank" -le 3075 ] 2>/dev/null || continue
+	# 记录当前网络在本次扫描里的强度，用于后面的滞后比较
+	[ "$ssid" = "$cur" ] && cur_rank="$rank"
+	# 已选定最强候选后，只继续找当前网络的强度
+	[ -n "$best" ] && continue
+	# 从 mmdvmwifi 的 profile 中找该 SSID 的密码与频段；开放网络 key 为空也允许
+	for p in $(uci show mmdvmwifi 2>/dev/null | sed -n 's/^mmdvmwifi\.\([^.=]*\)=wifi-profile$/\1/p'); do
+		[ "$(uci -q get "mmdvmwifi.$p.ssid")" = "$ssid" ] || continue
+		# profile 的 band 为空（旧版本保存）时按扫描到的频段处理，
+		# 否则永远匹配不上，扫到了也不会切换
+		pb=$(uci -q get "mmdvmwifi.$p.band")
+		[ -n "$pb" ] && [ "$pb" != "$scanband" ] && continue
+		key=$(uci -q get "mmdvmwifi.$p.key")
+		band="$pb"; [ -n "$band" ] || band="$scanband"
+		best="$ssid"; best_rank="$rank"
+		break
+	done
+done <<EOF
+$candidates
+EOF
+[ -n "$best" ] || exit 0
+# 最强的已保存网络就是当前配置：不需要换 SSID，
+# 但 STA 可能被守护停用了（AP 独占射频时），必须重新启用，否则永远连不上
+if [ "$best" = "$cur" ]; then
+	if [ "$(uci -q get wireless.mmdvm_sta.disabled)" = "0" ]; then
+		exit 0
+	fi
+	uci set wireless.mmdvm_sta.disabled=0
+	uci commit wireless >/dev/null 2>&1
+	wifi reload >/dev/null 2>&1
+	sleep 6
+	/etc/init.d/network reload >/dev/null 2>&1
+	exit 0
+fi
+# 当前网络仍可见且差距不到 8dB：保持不动，避免在两个网络间来回跳。
+# rank=3000-signal，1 个单位就是 1dB，所以是 +8 而不是 +800。
+if [ -n "$cur_rank" ] && [ $((best_rank + 8)) -gt "$cur_rank" ]; then
+	exit 0
+fi
+
+r2=""; r5=""
+for r in $(uci show wireless 2>/dev/null | sed -n 's/^wireless\.\([^.=]*\)=wifi-device$/\1/p'); do
+	b=$(uci -q get "wireless.$r.band")
+	[ "$b" = "2g" ] && r2="$r"
+	[ "$b" = "5g" ] && r5="$r"
+done
+dev="$r2"; [ "$band" = "5g" ] && [ -n "$r5" ] && dev="$r5"
+[ -n "$dev" ] || exit 0
+
+uci set wireless.mmdvm_sta.device="$dev"
+uci set wireless.mmdvm_sta.network=wwan
+uci set wireless.mmdvm_sta.ifname=mmdvmsta
+uci set wireless.mmdvm_sta.ssid="$best"
+uci set wireless.mmdvm_sta.key="$key"
+if [ -n "$key" ]; then
+	uci set wireless.mmdvm_sta.encryption=psk2
+else
+	uci set wireless.mmdvm_sta.encryption=none
+fi
+uci set wireless.mmdvm_sta.disabled=0
+uci set network.wwan=interface
+uci set network.wwan.proto=dhcp
+uci set network.wwan.device=mmdvmsta
+# 上行优先级 有线(10) > 无线(20) > 4G(30)：metric 相同会被无线抢走默认路由
+uci set network.wwan.metric=20
+uci commit network >/dev/null 2>&1
+uci commit wireless >/dev/null 2>&1
+# HLK-7628N（单 2.4G）：wifi reload 只要 1 秒且会重建 netdev，
+# 用 down/up 会断流 20 秒，热点也跟着掉。这里按机型分流。
+is_7628() {
+	for f in /tmp/sysinfo/board_name /tmp/sysinfo/model /etc/board.json /proc/device-tree/compatible; do
+		[ -r "$f" ] || continue
+		grep -qiE 'hlk-?7628' "$f" 2>/dev/null && return 0
+	done
+	return 1
+}
+if is_7628; then
+	wifi reload >/dev/null 2>&1
+	sleep 6
+	/etc/init.d/network reload >/dev/null 2>&1
+	exit 0
+fi
+
+# ath11k 上 wifi reload 不重建 netdev，必须 wifi down → 删残留 phy 配置 → wpad restart → wifi up
+i=0
+while [ $i -lt 3 ]; do
+	wifi down >/dev/null 2>&1
+	sleep 3
+	rm -f /var/run/hostapd-phy*.conf 2>/dev/null
+	/etc/init.d/wpad restart >/dev/null 2>&1
+	sleep 4
+	wifi up >/dev/null 2>&1
+	sleep 12
+	[ -e /sys/class/net/mmdvmsta ] && break
+	i=$((i+1))
+done
+/etc/init.d/network reload >/dev/null 2>&1
+exit 0

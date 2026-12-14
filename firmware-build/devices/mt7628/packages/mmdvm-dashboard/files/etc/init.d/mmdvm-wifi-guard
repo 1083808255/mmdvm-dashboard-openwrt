@@ -1,0 +1,404 @@
+#!/bin/sh /etc/rc.common
+# WiFi 守护（HLK-7628N 单 2.4G）
+#
+# 规则：
+#  1) 每次开机后 60 秒内没有连上上游 WiFi，强制打开热点（4G 不算上游，只有 WiFi 才算）
+#  2) 开机决策只做一次；之后上游断开不再强制开热点，保持 STA 现状
+#  3) 有上游时热点按用户在面板里的开关（mmdvmwifi.main.ap_enabled）执行
+#  4) 只有连上上游 WiFi 时面板才允许手动关闭热点（由 api.uc 拦截）
+#
+# 单射频要点（实测结论）：
+#  - mt76 单射频在做扫描时，AP 虚拟接口发不出任何帧（handle_probe_req: send failed），
+#    手机就扫不到热点。所以「STA 一直找上游」与「AP 稳定广播」在单射频上互斥。
+#  - 实测 wifi down/up 要 20 秒；wifi reload 只要 1 秒。
+#  - 从 AP 接口定向扫描 3 个信道只要 2 秒，且扫描期间 AP 不中断。
+#    因此探测用 AP 接口定向扫描，不再反复重启射频。
+#  - STA 未连时把 STA 停用，AP 独占射频，热点才能稳定广播。
+#  - channel=auto 时 ACS 与扫描抢射频，必须固定信道。
+START=97
+STOP=10
+
+# 开机等待上游的秒数
+BOOT_WAIT=60
+# 无上游时探测周期（秒）
+PROBE_EVERY=300
+# 有上游时择优周期（秒）：当前网络变弱就切到更强的已保存网络
+SWITCH_EVERY=180
+FORCE_AP_CHANNEL=6
+# 探测信道：1/6/11 三个非重叠信道（2412/2437/2462 MHz）
+PROBE_FREQS="2412 2437 2462"
+
+# 开机决策为“无上游→开热点”时置位；拿到上游后清除。
+# 用于区分「开机就没上游」和「原本有上游、后来断了」：
+# 后者按用户要求保持 STA，不再强制开热点。
+AP_MODE_FLAG=/tmp/mmdvm-boot-ap
+
+is_managed_wifi() {
+	for f in /tmp/sysinfo/board_name /tmp/sysinfo/model /etc/board.json /proc/device-tree/compatible; do
+		[ -r "$f" ] || continue
+		grep -qiE 'hlk-?7628' "$f" 2>/dev/null && return 0
+	done
+	return 1
+}
+
+# 开机计时基准：/proc/uptime 单调递增，不受系统时钟被 NTP 校正的影响
+up_secs() {
+	cut -d. -f1 /proc/uptime
+}
+
+# 是否有上游网络：只看 wan / wwan 两个接口的 L3 设备。
+# 4G(wwan4g) 明确排除：4G 不算上游，否则只连 4G 时会被判为“有上游”，
+# 用户关掉热点就再也进不了管理页面。
+has_upstream() {
+	for i in wan wwan; do
+		d=$(ubus call network.interface.$i status 2>/dev/null | jsonfilter -e '@.l3_device' 2>/dev/null)
+		[ -n "$d" ] || continue
+		ip -4 addr show dev "$d" 2>/dev/null | grep -q 'inet ' && return 0
+	done
+	return 1
+}
+
+# 2.4G 上 AP 与 STA 同 phy，改配置后 wifi reload 不重建 netdev 时，
+# 需要 wifi down → 删残留 phy 配置 → wpad restart → wifi up。
+# 只在 reload 确认失败后兜底使用（约 20 秒中断）。
+restart_radios() {
+	wifi down >/dev/null 2>&1
+	sleep 3
+	rm -f /var/run/hostapd-phy*.conf 2>/dev/null
+	/etc/init.d/wpad restart >/dev/null 2>&1
+	sleep 4
+	wifi up >/dev/null 2>&1
+	sleep 12
+	/etc/init.d/network reload >/dev/null 2>&1
+}
+
+set_ap_channel() {
+	r=$(uci show wireless 2>/dev/null | sed -n 's/^wireless\.\([^.=]*\)=wifi-device$/\1/p' | head -1)
+	[ -n "$r" ] || return 1
+	[ "$(uci -q get "wireless.$r.band")" = "5g" ] && return 1
+	[ "$(uci -q get "wireless.$r.channel")" = "$FORCE_AP_CHANNEL" ] && return 1
+	uci set "wireless.$r.channel=$FORCE_AP_CHANNEL"
+	return 0
+}
+
+ap_sec_dev() {
+	b=$(uci -q get mmdvmwifi.main.ap_band); [ -n "$b" ] || b=2g
+	# 没有 5G AP（7628 单射频）时必须按 2.4G 处理，
+	# 否则 ap_band=5g 会把唯一的热点关掉，设备直接失联
+	[ -n "$(uci -q get wireless.mmdvm_ap_5g.device)" ] || b=2g
+	if [ "$b" = "5g" ]; then
+		AP_SEC=mmdvm_ap_5g; AP_DEV=mmdvm-ap5
+	else
+		AP_SEC=mmdvm_ap_2g; AP_DEV=mmdvm-ap2
+	fi
+	n=$(uci -q get wireless.$AP_SEC.ifname); [ -n "$n" ] && AP_DEV=$n
+}
+
+# 热点是否真的在广播。
+# OpenWrt 23.05 的 hostapd 是 ucode 实现，只有 ubus 对象 "hostapd"，
+# 没有 hostapd.<ifname> get_status，不能用它判断。
+# 也不能用 channel 判断：单射频 AP+STA 共存时 AP 跟随 STA 信道。
+# 统一以 iwinfo 报 Master 且带 ssid 为准。
+ap_up() {
+	ap_sec_dev
+	[ -e "/sys/class/net/$AP_DEV" ] || return 1
+	r=$(ubus call iwinfo info "{\"device\":\"$AP_DEV\"}" 2>/dev/null)
+	if [ -n "$r" ]; then
+		m=$(printf '%s' "$r" | jsonfilter -e '@.mode' 2>/dev/null)
+		case "$m" in AP|Master) ;; *) return 1 ;; esac
+		s=$(printf '%s' "$r" | jsonfilter -e '@.ssid' 2>/dev/null)
+		[ -n "$s" ] || return 1
+		return 0
+	fi
+	iw dev "$AP_DEV" info 2>/dev/null | grep -q 'type AP'
+}
+
+# 配置层面 STA 与热点都被关掉：射频上不会建出任何接口，既扫不了描，
+# 面板也进不来（对应「面板里忘记了当前网络、但没切到其他已保存网络」的状态）。
+# 用配置判断而不是看 netdev，避免 wifi down/up 重建射频的那十几秒被误判。
+wifi_all_disabled() {
+	if [ -n "$(uci -q get wireless.mmdvm_sta.ssid)" ] && [ "$(uci -q get wireless.mmdvm_sta.disabled)" != "1" ]; then
+		return 1
+	fi
+	ap_sec_dev
+	[ "$(uci -q get "wireless.$AP_SEC.disabled")" != "1" ] && return 1
+	return 0
+}
+
+# 按 on(1 开 / 0 关) 设置热点射频的 disabled 位。
+# 只在状态真的变化时才 wifi reload（1 秒），避免把 STA 反复打断。
+apply_ap() {
+	ap_sec_dev
+	if [ "$1" = "1" ]; then
+		if [ "$AP_SEC" = "mmdvm_ap_5g" ]; then d2=1; d5=0; else d2=0; d5=1; fi
+	else
+		d2=1; d5=1
+	fi
+	changed=0
+	if uci -q get wireless.mmdvm_ap_2g >/dev/null; then
+		[ "$(uci -q get wireless.mmdvm_ap_2g.disabled)" = "$d2" ] || { uci set wireless.mmdvm_ap_2g.disabled=$d2; changed=1; }
+	fi
+	if uci -q get wireless.mmdvm_ap_5g >/dev/null; then
+		[ "$(uci -q get wireless.mmdvm_ap_5g.disabled)" = "$d5" ] || { uci set wireless.mmdvm_ap_5g.disabled=$d5; changed=1; }
+	fi
+	[ "$changed" = "1" ] || [ "$2" = "force" ] || return 0
+	uci commit wireless >/dev/null 2>&1
+	wifi reload >/dev/null 2>&1
+	sleep 8
+	# reload 没能把 AP 拉起来时兜底重启射频（约 20 秒中断）
+	if [ "$1" = "1" ] && ! ap_up; then
+		logger -t mmdvm-wifi-guard "热点 reload 未起来，重启射频"
+		restart_radios
+	fi
+}
+
+# 停用/启用 STA 接口。只改 disabled 位 + wifi reload（1 秒），
+# 不用 wifi down/up，避免 20 秒断流。
+set_sta() {
+	[ -n "$(uci -q get wireless.mmdvm_sta.ssid)" ] || return 1
+	[ "$(uci -q get wireless.mmdvm_sta.disabled)" = "$1" ] && return 1
+	uci set wireless.mmdvm_sta.disabled="$1"
+	uci commit wireless >/dev/null 2>&1
+	wifi reload >/dev/null 2>&1
+	return 0
+}
+
+# 在指定接口上定向扫描 3 个非重叠信道（实测 2 秒）。
+# 结果写 /tmp/mmdvm-wifi-scan.tsv，每行：rank(3000-signal)<TAB>band<TAB>ssid
+# rank 越小信号越强：-56dBm → 3056，-90dBm → 3090；rank<=3075 即信号强于 -75dBm。
+# 必须用 3000-sig（sig 是负数，写成 3000+sig 会把强弱顺序颠倒，
+# 升序排序后最弱的网络排最前，择优时反而选中远端的弱信号）。
+scan_dev() {
+	out=/tmp/mmdvm-ap-scan.raw
+	iw dev "$1" scan freq $PROBE_FREQS >"$out" 2>/dev/null || return 1
+	awk '
+		/^BSS /            { sig="" }
+		/^[ \t]*signal:/   { gsub(/[^0-9.-]/,"",$2); sig=$2 }
+		/^[ \t]*SSID:/     {
+			ssid=$0; sub(/^[ \t]*SSID:[ \t]*/,"",ssid)
+			if (sig!="" && ssid!="") printf "%d\t%s\t%s\n", 3000-sig, "2g", ssid
+		}
+	' "$out" > /tmp/mmdvm-wifi-scan.tsv 2>/dev/null
+	[ -s /tmp/mmdvm-wifi-scan.tsv ]
+}
+
+# 从 AP 接口扫描：AP 模式下用，扫描 2 秒，热点不中断
+scan_from_ap() {
+	ap_sec_dev
+	[ -e "/sys/class/net/$AP_DEV" ] || return 1
+	scan_dev "$AP_DEV"
+}
+
+# 从 STA 接口扫描：非 AP 模式用（此时热点可能已关闭，只能走 STA）。
+# STA 接口尚未建立时退回 AP 接口扫（同一个 phy，扫到的结果一样）
+scan_from_sta() {
+	d=$(uci -q get wireless.mmdvm_sta.ifname); [ -n "$d" ] || d=mmdvmsta
+	if [ -e "/sys/class/net/$d" ]; then
+		scan_dev "$d" && return 0
+	fi
+	ap_sec_dev
+	[ -e "/sys/class/net/$AP_DEV" ] || return 1
+	scan_dev "$AP_DEV"
+}
+
+# 按已生成的扫描结果（/tmp/mmdvm-wifi-scan.tsv）判断是否有已保存的上游，
+# 有就启用 STA 并择优连接。扫描由调用方用 scan_from_ap / scan_from_sta 完成。
+probe_upstream() {
+	[ -s /tmp/mmdvm-wifi-scan.tsv ] || return 1
+	hit=0
+	while IFS="$(printf '\t')" read -r rank _band ssid; do
+		[ -n "$ssid" ] || continue
+		[ "$rank" -le 3075 ] 2>/dev/null || continue
+		for p in $(uci show mmdvmwifi 2>/dev/null | sed -n 's/^mmdvmwifi\.\([^.=]*\)=wifi-profile$/\1/p'); do
+			if [ "$(uci -q get "mmdvmwifi.$p.ssid")" = "$ssid" ]; then
+				hit=1
+				break
+			fi
+		done
+		[ "$hit" = "1" ] && break
+	done < /tmp/mmdvm-wifi-scan.tsv
+	[ "$hit" = "1" ] || return 1
+	# 命中：启用 STA 让它自动关联（reload 1 秒）
+	if [ "$(uci -q get wireless.mmdvm_sta.disabled)" != "0" ]; then
+		uci set wireless.mmdvm_sta.disabled=0
+		uci commit wireless >/dev/null 2>&1
+		wifi reload >/dev/null 2>&1
+	fi
+	# 多个已保存 profile 时择优（select 会按信号选最强并写回 STA 配置）
+	[ -x /usr/bin/mmdvm-wifi-select ] && /usr/bin/mmdvm-wifi-select >/dev/null 2>&1
+	return 0
+}
+
+# 无上游稳定态：固定信道 + AP 打开 + STA 停用（AP 独占射频）
+enter_ap_mode() {
+	set_ap_channel
+	uci set wireless.mmdvm_ap_2g.disabled=0
+	[ "$(uci -q get wireless.mmdvm_sta.disabled)" = "1" ] || uci set wireless.mmdvm_sta.disabled=1
+	uci commit wireless >/dev/null 2>&1
+	echo 1 > /tmp/mmdvm-ap-force
+	touch "$AP_MODE_FLAG"
+	wifi reload >/dev/null 2>&1
+	sleep 8
+	if ! ap_up; then
+		logger -t mmdvm-wifi-guard "热点未起来，重启射频"
+		restart_radios
+	fi
+}
+
+# 有上游：清掉强制标记，热点按用户设置，STA 保持启用
+enter_upstream_mode() {
+	rm -f /tmp/mmdvm-ap-force
+	rm -f "$AP_MODE_FLAG"
+	set_sta 0
+	en=$(uci -q get mmdvmwifi.main.ap_enabled); [ -n "$en" ] || en=1
+	apply_ap "$en"
+}
+
+# 探测并尝试连上已保存的上游，返回 0 表示连上了。
+# from=ap ：热点在广播，用 AP 接口扫描（2 秒，热点不中断）
+# from=sta：热点可能关闭，用 STA 接口扫描
+try_probe() {
+	if [ "$1" = "ap" ]; then scan_from_ap; else scan_from_sta; fi || return 1
+	probe_upstream || return 1
+	logger -t mmdvm-wifi-guard "探测：扫到已保存上游，尝试连接"
+	i=0
+	while [ $i -lt 4 ]; do
+		sleep 5
+		has_upstream && return 0
+		i=$((i+1))
+	done
+	return 1
+}
+
+# 开机决策（只做一次）：
+#  60 秒内连上上游 WiFi → 热点按用户设置
+#  60 秒仍无上游       → 停用 STA、固定信道、强制打开热点
+# 等待期间每 20 秒尝试切换一次已保存的 WiFi：开机时 STA 卡在一个
+# 已经消失的 SSID 上时，只干等永远不会换到旁边还在的已保存网络
+boot_decide() {
+	[ -f /tmp/mmdvm-boot-decided ] && return 0
+	start=$(up_secs)
+	next_try=$((start + 20))
+	while :; do
+		if has_upstream; then
+			en=$(uci -q get mmdvmwifi.main.ap_enabled); [ -n "$en" ] || en=1
+			apply_ap "$en"
+			logger -t mmdvm-wifi-guard "开机已连上游 WiFi，热点按设置（$en）"
+			touch /tmp/mmdvm-boot-decided
+			return 0
+		fi
+		now=$(up_secs)
+		# 只有剩余时间够一次完整探测（扫描+关联等待约 25 秒）才去试，
+		# 否则会超出用户要求的 60 秒才开热点
+		if [ "$now" -ge "$next_try" ] && [ $((now - start + 25)) -le "$BOOT_WAIT" ]; then
+			next_try=$((now + 20))
+			try_probe sta && continue
+		fi
+		[ $((now - start)) -ge "$BOOT_WAIT" ] && break
+		sleep 5
+	done
+	logger -t mmdvm-wifi-guard "开机 ${BOOT_WAIT}s 无上游 WiFi，停用 STA 并强制开热点（信道 $FORCE_AP_CHANNEL）"
+	enter_ap_mode
+	touch /tmp/mmdvm-boot-decided
+}
+
+# 新配置 120 秒拿不到上游：还原到上一个配置
+rollback() {
+	if [ -f /etc/config/wireless.mmdvm-prev ]; then
+		cp /etc/config/wireless.mmdvm-prev /etc/config/wireless
+		uci commit wireless >/dev/null 2>&1
+		wifi reload >/dev/null 2>&1
+		sleep 8
+		ap_up || restart_radios
+	fi
+	rm -f /tmp/mmdvm-wifi-pending
+}
+
+loop() {
+	# 首次探测必须等满一个周期：AP 刚被强制拉起，射频要时间稳定，
+	# 立刻探测会扫到旁边已保存的上游并马上连上，热点只开十几秒就关，
+	# 用户侧表现为「热点闪一下又没了」
+	local next_probe=$(( $(up_secs) + PROBE_EVERY ))
+	# 有上游时的择优周期：更长，避免频繁扫描打断热点
+	local next_switch=$(( $(up_secs) + SWITCH_EVERY ))
+	while :; do
+		sleep 10
+		now=$(up_secs)
+		up=0
+		has_upstream && up=1
+
+		# 配置写入后：拿到上游即确认生效；否则 120 秒超时回滚
+		if [ -f /tmp/mmdvm-wifi-pending ]; then
+			if [ "$up" = "1" ]; then
+				rm -f /tmp/mmdvm-wifi-pending
+			else
+				mtime=$(date -r /tmp/mmdvm-wifi-pending +%s 2>/dev/null || date +%s)
+				age=$(( $(date +%s) - mtime ))
+				[ "$age" -ge 120 ] && rollback
+			fi
+		fi
+
+		if [ "$up" = "1" ]; then
+			# 上游可用：清掉强制标记，热点按用户设置
+			if [ -f /tmp/mmdvm-ap-force ] || [ -f "$AP_MODE_FLAG" ]; then
+				enter_upstream_mode
+				logger -t mmdvm-wifi-guard "上游已恢复，热点按设置还原"
+			fi
+			# 有上游时也周期择优：当前网络变弱、旁边有更强的已保存网络时切过去
+			if [ "$now" -ge "$next_switch" ]; then
+				next_switch=$((now + SWITCH_EVERY))
+				scan_from_sta >/dev/null 2>&1 && /usr/bin/mmdvm-wifi-select >/dev/null 2>&1
+			fi
+		elif [ -f "$AP_MODE_FLAG" ]; then
+			# 开机就没上游：保持 AP 独占 + 周期探测。
+			# 探测只在 AP 接口扫 2 秒，热点不中断。
+			if [ "$now" -ge "$next_probe" ]; then
+				next_probe=$((now + PROBE_EVERY))
+				if try_probe ap; then
+					enter_upstream_mode
+					logger -t mmdvm-wifi-guard "周期探测：已连上上游"
+					next_switch=$((now + SWITCH_EVERY))
+				else
+					# 没连上就回到 AP 独占，热点继续广播
+					has_upstream || enter_ap_mode
+				fi
+			fi
+		else
+			# 原本有上游、后来断开：按用户要求保持 STA 现状、不强制开热点，
+			# 但要继续在已保存的 WiFi 之间尝试切换，否则会一直卡在断掉的那个上
+			if wifi_all_disabled; then
+				# 兜底：STA 与热点在配置里都被关掉（例如面板里忘记了当前网络、又没有剩余
+				# 已保存网络），射频上不会建出接口，连扫描都发不出来，必须开热点才管得到设备
+				logger -t mmdvm-wifi-guard "STA 与热点均已停用，重新打开热点以便管理"
+				enter_ap_mode
+				next_probe=$((now + PROBE_EVERY))
+			elif [ "$now" -ge "$next_probe" ]; then
+				next_probe=$((now + PROBE_EVERY))
+				try_probe sta && logger -t mmdvm-wifi-guard "上游断开后已切换到其他已保存 WiFi"
+			fi
+		fi
+	done
+}
+
+start() {
+	is_managed_wifi || return 0
+	[ -f /etc/config/mmdvmwifi ] || return 0
+	pidfile=/tmp/mmdvm-wifi-guard.pid
+	if [ -f "$pidfile" ] && kill -0 "$(cat "$pidfile" 2>/dev/null)" 2>/dev/null; then
+		return 0
+	fi
+	# 先做开机决策（最多等 60 秒），再进入常态循环
+	( boot_decide; loop ) >/dev/null 2>&1 &
+	echo $! > "$pidfile"
+}
+
+boot() {
+	is_managed_wifi || return 0
+	start
+}
+
+stop() {
+	pidfile=/tmp/mmdvm-wifi-guard.pid
+	[ -f "$pidfile" ] && kill "$(cat "$pidfile" 2>/dev/null)" 2>/dev/null
+	rm -f "$pidfile"
+}

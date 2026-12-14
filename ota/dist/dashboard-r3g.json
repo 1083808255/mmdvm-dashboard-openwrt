@@ -1,0 +1,8 @@
+{
+  "version": "V0.678",
+  "url": "https://gitee.com/xyinmaster/dashboard-ota/raw/main/dashboard-r3g-V0.678.tar.gz",
+  "sha256": "bad45e5cdcc3a97d29bc9f451df6dcc7de76be08d1287f09e1a40613081bd8c4",
+  "size": 158472,
+  "notes": "仪表盘更新 V0.678（r3g）",
+  "endpoints": ["auth","basic","calibration","configs","fw","lastheard","lhclear","live","log","luci","ota","page","ports","services","status","system","tg","xlxhosts"]
+}

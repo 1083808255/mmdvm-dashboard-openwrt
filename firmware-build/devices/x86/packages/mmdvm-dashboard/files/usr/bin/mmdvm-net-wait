@@ -1,0 +1,18 @@
+#!/bin/sh
+# 等待上游网络真正可用：有默认路由且能 ping 通公网 DNS 才算连上互联网。
+# 首次开机时 WiFi/DHCP 往往还没就绪，立即下载呼号库必然失败；调用方在本脚本
+# 返回 0 后再延迟下载。最多等 30 分钟，超时返回 1，交给每日 cron 更新。
+MAX=${1:-1800}
+waited=0
+while [ "$waited" -lt "$MAX" ]; do
+	# 没有默认路由时直接等下一轮，避免无意义的 ping 超时
+	if ip route show default 2>/dev/null | grep -q .; then
+		ping -c 1 -W 2 223.5.5.5 >/dev/null 2>&1 && exit 0
+		# 个别网络禁 ICMP，用 DNS 查询兜底（直接问 223.5.5.5，不依赖本地 dnsmasq）
+		nslookup www.baidu.com 223.5.5.5 2>/dev/null | grep -q 'Name:' && exit 0
+	fi
+	sleep 10
+	waited=$((waited + 10))
+done
+logger -t mmdvm-net-wait "等待上游网络超时（${MAX} 秒），本次跳过呼号库下载"
+exit 1

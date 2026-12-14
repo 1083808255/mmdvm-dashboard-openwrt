@@ -1,0 +1,85 @@
+#!/bin/sh
+# 仪表盘 API 字节码守护（MT7628）
+# 背景：单核 580MHz 上源码直跑 api.uc.src 约 1 秒/次，前端每秒轮询会打满 CPU，
+#       所以 api.uc 必须保持为字节码（约 80ms/次），不能退回源码解释执行。
+# 三道闸：
+#   1) 编译产物必须通过魔数+体积校验才允许覆盖 api.uc，坏编译绝不落地；
+#   2) api.uc 变成残片（历史故障：41 字节空字节码）时自动从源码副本重建；
+#   3) 只有完好的源码才允许写回 api.uc.src，绝不用残片污染源码副本。
+P=/www-dash/api/api.uc
+SRC=/www-dash/api/api.uc.src
+BC="$P.bc"
+UC=/usr/bin/ucode
+# 体积下限：正常字节码约 178KB、源码约 234KB；低于此值必然是坏文件
+MIN_BC=100000
+MIN_SRC=10000
+# ucode 字节码魔数：ESC + "ucb"，紧跟在 shebang 之后（第 22~25 字节）
+UCB_MAGIC=$(printf '\033ucb')
+
+[ -x "$UC" ] || exit 0
+
+fsize() {
+	wc -c < "$1" 2>/dev/null | tr -d ' \t\n'
+}
+is_bc() {
+	[ -f "$1" ] || return 1
+	m=$(tail -c +22 "$1" 2>/dev/null | head -c 4)
+	[ "$m" = "$UCB_MAGIC" ]
+}
+# 完好的字节码：魔数正确且体积达标。残片也带魔数，必须靠体积排除。
+bc_ok() {
+	is_bc "$1" || return 1
+	s=$(fsize "$1")
+	[ -n "$s" ] && [ "$s" -ge "$MIN_BC" ] 2>/dev/null
+}
+# 完好的源码：非字节码、体积达标
+src_ok() {
+	[ -f "$1" ] || return 1
+	s=$(fsize "$1")
+	[ -n "$s" ] && [ "$s" -ge "$MIN_SRC" ] 2>/dev/null || return 1
+	is_bc "$1" && return 1
+	return 0
+}
+
+# 从源码副本编译并安装；任一步校验失败都保留原 api.uc
+build() {
+	if ! src_ok "$SRC"; then
+		logger -p daemon.err -t mmdvm-dashboard-bc-guard "源码副本不可用，无法重建 api.uc，需重新安装 mmdvm-dashboard" 2>/dev/null || :
+		return 1
+	fi
+	rm -f "$BC"
+	if ! "$UC" -c -s -o "$BC" "$SRC" 2>/dev/null; then
+		rm -f "$BC"
+		logger -p daemon.warn -t mmdvm-dashboard-bc-guard "字节码编译失败，保留原 api.uc" 2>/dev/null || :
+		return 1
+	fi
+	if ! bc_ok "$BC"; then
+		rm -f "$BC"
+		logger -p daemon.warn -t mmdvm-dashboard-bc-guard "编译产物校验失败（体积或魔数异常），保留原 api.uc" 2>/dev/null || :
+		return 1
+	fi
+	chmod 0755 "$BC"
+	mv -f "$BC" "$P"
+	return 0
+}
+
+# 1) api.uc 已是完好字节码：解释器没升级就直接结束
+if bc_ok "$P"; then
+	[ "$P" -nt "$UC" ] && exit 0
+	build
+	exit 0
+fi
+
+# 2) api.uc 是完好的源码（手动覆盖或旧安装包）：先备份到 src，再编译
+if src_ok "$P"; then
+	if ! src_ok "$SRC"; then
+		cp -f "$P" "$SRC" && chmod 0755 "$SRC" && sync
+	fi
+	build
+	exit 0
+fi
+
+# 3) 既不是字节码也不是源码：残片 / 截断 / 空文件，从源码副本重建
+logger -p daemon.warn -t mmdvm-dashboard-bc-guard "api.uc 异常（$(fsize "$P" 2>/dev/null || echo 0) 字节），尝试从源码副本重建" 2>/dev/null || :
+build
+exit 0

@@ -1,0 +1,226 @@
+#!/bin/sh /etc/rc.common
+# WiFi 守护：无上游强制开热点 + 配置错误 120 秒回滚 + 多 STA 择优
+# 本机型：AX5（双频）；其它机型 start 直接退出
+START=97
+STOP=10
+
+is_managed_wifi() {
+	for f in /tmp/sysinfo/board_name /tmp/sysinfo/model /etc/board.json /proc/device-tree/compatible; do
+		[ -r "$f" ] || continue
+		grep -qiE 'ax5' "$f" 2>/dev/null && return 0
+	done
+	return 1
+}
+
+# 是否有上游网络：只看 wan / wwan 两个接口的 L3 设备。
+# 4G(wwan4g) 明确排除：4G 不算上游，否则只连 4G 时会被判为“有上游”，
+# 用户关掉热点就再也进不了管理页面。
+has_upstream() {
+	for i in wan wwan; do
+		d=$(ubus call network.interface.$i status 2>/dev/null | jsonfilter -e '@.l3_device' 2>/dev/null)
+		[ -n "$d" ] || continue
+		ip -4 addr show dev "$d" 2>/dev/null | grep -q 'inet ' && return 0
+	done
+	return 1
+}
+
+# ath11k 上 wifi reload 不重建 netdev（Resource busy），逐射频 ubus down/up 会残留
+# hostapd 接口（already in use），必须 wifi down → 删残留 phy 配置 → wpad restart → wifi up
+# 2.4G 上 AP 与 STA 同 phy，AP 的 ACS 扫描会和 STA 扫描抢射频（SCAN-FAILED ret=-16），
+# 首次 wifi up 常失败，需重试
+restart_radios() {
+	i=0
+	while [ $i -lt 3 ]; do
+		wifi down >/dev/null 2>&1
+		sleep 3
+		rm -f /var/run/hostapd-phy*.conf 2>/dev/null
+		/etc/init.d/wpad restart >/dev/null 2>&1
+		sleep 4
+		wifi up >/dev/null 2>&1
+		sleep 12
+		if [ "$(uci -q get wireless.mmdvm_sta.disabled)" != "0" ] || [ -z "$(uci -q get wireless.mmdvm_sta.ssid)" ]; then
+			break
+		fi
+		[ -e /sys/class/net/mmdvmsta ] && break
+		i=$((i+1))
+	done
+	/etc/init.d/network reload >/dev/null 2>&1
+}
+
+# 按 on(1 开 / 0 关) 设置热点射频的 disabled 位。
+# 逐射频重启要 8 秒，loop 每 10 秒调一次，必须只在状态真的变化时重启，
+# 否则射频被反复拉起，STA 永远关联不上
+apply_ap() {
+	b=$(uci -q get mmdvmwifi.main.ap_band); [ -n "$b" ] || b=2g
+	# 没有 5G AP（7628 单射频）时必须按 2.4G 处理，
+	# 否则 ap_band=5g 会把唯一的热点关掉，设备直接失联
+	[ -n "$(uci -q get wireless.mmdvm_ap_5g.device)" ] || b=2g
+	if [ "$1" = "1" ]; then
+		if [ "$b" = "5g" ]; then d2=1; d5=0; else d2=0; d5=1; fi
+	else
+		d2=1; d5=1
+	fi
+	changed=0
+	if uci -q get wireless.mmdvm_ap_2g >/dev/null; then
+		[ "$(uci -q get wireless.mmdvm_ap_2g.disabled)" = "$d2" ] || { uci set wireless.mmdvm_ap_2g.disabled=$d2; changed=1; }
+	fi
+	if uci -q get wireless.mmdvm_ap_5g >/dev/null; then
+		[ "$(uci -q get wireless.mmdvm_ap_5g.disabled)" = "$d5" ] || { uci set wireless.mmdvm_ap_5g.disabled=$d5; changed=1; }
+	fi
+	ap_restarted=0
+	if [ "$changed" = "1" ] || [ "$2" = "force" ]; then
+		uci commit wireless >/dev/null 2>&1
+		restart_radios
+		ap_restarted=1
+	fi
+}
+
+# 热点是否真的在广播：必须由内核接口 + iwinfo 双重确认。
+# 只改 uci 不算数——射频没起来时 uci 里 disabled=0 一样存在，
+# 必须看到 netdev 且 iwinfo 报 mode=AP 并带 ssid，才能确认热点真的开了。
+ap_up() {
+	b=$(uci -q get mmdvmwifi.main.ap_band); [ -n "$b" ] || b=2g
+	[ -n "$(uci -q get wireless.mmdvm_ap_5g.device)" ] || b=2g
+	if [ "$b" = "5g" ]; then sec=mmdvm_ap_5g; dev=mmdvm-ap5; else sec=mmdvm_ap_2g; dev=mmdvm-ap2; fi
+	n=$(uci -q get wireless.$sec.ifname); [ -n "$n" ] && dev=$n
+	if [ ! -e "/sys/class/net/$dev" ]; then
+		# 老配置没写 ifname 时接口名由系统分配，从 wifi status 反查
+		dev=$(wifi status 2>/dev/null | jsonfilter -e "@.*.interfaces[@.section='$sec'].ifname" 2>/dev/null | head -1)
+		[ -n "$dev" ] || return 1
+	fi
+	# iwinfo 直接反映 hostapd 是否已把该接口拉成 AP（未就绪时 mode 为空）。
+	# 注意：OpenWrt 的 iwinfo 把 AP 模式报成 "Master"，不是 "AP"。
+	r=$(ubus call iwinfo info "{\"device\":\"$dev\"}" 2>/dev/null)
+	if [ -n "$r" ]; then
+		m=$(printf '%s' "$r" | jsonfilter -e '@.mode' 2>/dev/null)
+		case "$m" in
+			AP|Master) ;;
+			*) return 1 ;;
+		esac
+		s=$(printf '%s' "$r" | jsonfilter -e '@.ssid' 2>/dev/null)
+		[ -n "$s" ] || return 1
+		return 0
+	fi
+	# 没有 iwinfo 时退回 iw：必须同时是 type AP 且带 ssid
+	info=$(iw dev "$dev" info 2>/dev/null) || return 1
+	printf '%s\n' "$info" | grep -q 'type AP' || return 1
+	printf '%s\n' "$info" | grep -q '^[[:space:]]*ssid ' || return 1
+	return 0
+}
+
+# 无上游：强制开热点，并持续确认射频真的起来。
+# 射频重启本身要 20 秒，期间 ap_up 必然失败；因此连续 3 轮（约 30 秒）
+# 都确认不了才认定热点真的没起来，避免把正在启动的射频反复打断。
+AP_FAIL_LIMIT=3
+
+force_ap() {
+	apply_ap 1 "$1"
+	echo 1 > /tmp/mmdvm-ap-force
+	if ap_up; then
+		if [ -f /tmp/mmdvm-ap-tries ]; then
+			logger -t mmdvm-wifi-guard "热点已确认开启，停止重试"
+			rm -f /tmp/mmdvm-ap-tries
+		fi
+		return 0
+	fi
+	# 失败计数持久化在 /tmp，进程重启后仍能继续退避
+	t=$(cat /tmp/mmdvm-ap-tries 2>/dev/null); [ -n "$t" ] || t=0
+	t=$((t + 1))
+	echo "$t" > /tmp/mmdvm-ap-tries
+	# 本轮刚重启过射频，或还没连续失败够 3 轮：先观察，别打断正在启动的射频
+	[ "$ap_restarted" = "1" ] && return 1
+	[ "$t" -lt "$AP_FAIL_LIMIT" ] && return 1
+	# 达到阈值立即强拉一次，之后每 6 轮（约 1 分钟）再拉一次，直到确认成功
+	if [ "$t" -eq "$AP_FAIL_LIMIT" ] || [ $((t % 6)) -eq 0 ]; then
+		logger -t mmdvm-wifi-guard "热点未确认开启（连续 $t 次），强制重启射频"
+		apply_ap 1 force
+	fi
+	return 1
+}
+
+# 上游恢复：把热点还原成用户配置的开关状态，避免强制开启后一直开着
+restore_ap() {
+	rm -f /tmp/mmdvm-ap-tries
+	en=$(uci -q get mmdvmwifi.main.ap_enabled); [ -n "$en" ] || en=1
+	apply_ap "$en"
+}
+
+rollback() {
+	if [ -f /etc/config/wireless.mmdvm-prev ]; then
+		cp /etc/config/wireless.mmdvm-prev /etc/config/wireless
+		uci commit wireless >/dev/null 2>&1
+	fi
+	rm -f /tmp/mmdvm-wifi-pending
+	force_ap force
+}
+
+loop() {
+	local ticks=0
+	while :; do
+		sleep 10
+		ticks=$((ticks + 1))
+		up=0
+		has_upstream && up=1
+
+		# 配置写入后：拿到上游即确认生效；否则 120 秒超时回滚
+		if [ -f /tmp/mmdvm-wifi-pending ]; then
+			if [ "$up" = "1" ]; then
+				rm -f /tmp/mmdvm-wifi-pending
+			else
+				# busybox 无 stat applet，用 date -r 取文件 mtime
+				mtime=$(date -r /tmp/mmdvm-wifi-pending +%s 2>/dev/null || date +%s)
+				age=$(( $(date +%s) - mtime ))
+				[ "$age" -ge 120 ] && rollback
+			fi
+		fi
+
+		# 无上游就强制开热点：不看开机时长，也不看用户手动关闭状态。
+		# 上游恢复后按用户配置还原热点开关，并清掉强制标记。
+		if [ "$up" = "1" ]; then
+			if [ -f /tmp/mmdvm-ap-force ]; then
+				restore_ap
+				rm -f /tmp/mmdvm-ap-force
+			fi
+		else
+			# 热点必须真的在广播才算完成；force_ap 内部会一直复查并退避重试
+			force_ap
+		fi
+
+		# 每 6 次（约 60 秒）无上游触发一次 STA 择优；有上游每 18 次（约 180 秒）
+		# 切换前保存回滚点并置 pending，新网络 120 秒内拿不到上游则回滚并强制开热点
+		if [ -x /usr/bin/mmdvm-wifi-select ]; then
+			if [ "$up" = "1" ]; then
+				if [ $((ticks % 18)) -eq 0 ]; then
+					cp -f /etc/config/wireless /etc/config/wireless.mmdvm-prev 2>/dev/null
+					touch /tmp/mmdvm-wifi-pending
+					/usr/bin/mmdvm-wifi-select >/dev/null 2>&1
+					has_upstream && rm -f /tmp/mmdvm-wifi-pending
+				fi
+			else
+				[ $((ticks % 6)) -eq 0 ] && /usr/bin/mmdvm-wifi-select >/dev/null 2>&1
+			fi
+		fi
+	done
+}
+
+start() {
+	is_managed_wifi || return 0
+	[ -f /etc/config/mmdvmwifi ] || return 0
+	pidfile=/tmp/mmdvm-wifi-guard.pid
+	if [ -f "$pidfile" ] && kill -0 "$(cat "$pidfile" 2>/dev/null)" 2>/dev/null; then
+		return 0
+	fi
+	( loop ) >/dev/null 2>&1 &
+	echo $! > "$pidfile"
+}
+
+boot() {
+	is_managed_wifi || return 0
+	echo 1 > /tmp/mmdvm-ap-force
+	start
+}
+stop() {
+	pidfile=/tmp/mmdvm-wifi-guard.pid
+	[ -f "$pidfile" ] && kill "$(cat "$pidfile" 2>/dev/null)" 2>/dev/null
+	rm -f "$pidfile"
+}

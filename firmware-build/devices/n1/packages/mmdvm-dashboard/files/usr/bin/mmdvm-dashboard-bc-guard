@@ -1,0 +1,67 @@
+#!/bin/sh
+# 仪表盘 API 字节码守护：
+# - api.uc 保持为源码文件，由 uhttpd 直接解释执行；
+# - 仅在 api.uc 被意外替换为无法执行的残片时，从 api.uc.src 源码副本恢复；
+# - 绝不把编译产物写回 api.uc，避免一次坏编译永久废掉线上 API。
+P=/www-dash/api/api.uc
+SRC=/www-dash/api/api.uc.src
+UC=/usr/bin/ucode
+# 源码与字节码的最低合理体积：低于此值必然是坏文件（历史故障的 41 字节残片）
+MIN_SRC=10000
+[ -x "$UC" ] || exit 0
+[ -f "$SRC" ] || exit 0
+
+# 是否已是 ucode 字节码：magic 1b 75 63 62（ESC + "ucb"），
+# 有 shebang 时位于第 21 字节，无 shebang 时在第 1 字节。
+is_bc() {
+	f=$1
+	[ -f "$f" ] || return 1
+	if command -v od >/dev/null 2>&1; then
+		m=$(od -An -tx1 -N4 "$f" 2>/dev/null | tr -d ' \t\n')
+		[ "$m" = "1b756362" ] && return 0
+		m=$(od -An -tx1 -j20 -N4 "$f" 2>/dev/null | tr -d ' \t\n')
+		[ "$m" = "1b756362" ] && return 0
+	else
+		head -c 4 "$f" 2>/dev/null | grep -qF "$(printf '\033ucb')" && return 0
+		tail -c +21 "$f" 2>/dev/null | head -c 4 | grep -qF "$(printf '\033ucb')" && return 0
+	fi
+	return 1
+}
+# 源码副本必须是非字节码的、体积达标的 ucode 源码
+src_ok() {
+	[ -f "$SRC" ] || return 1
+	size=$(wc -c < "$SRC" 2>/dev/null || echo 0)
+	[ "$size" -ge "$MIN_SRC" ] || return 1
+	is_bc "$SRC" && return 1
+	return 0
+}
+
+# 1) 源码完好：api.uc 必须存在且非字节码、体积达标，否则从 SRC 恢复
+if src_ok; then
+	need_restore=0
+	if [ ! -f "$P" ]; then
+		need_restore=1
+	else
+		is_bc "$P" && need_restore=1
+		size=$(wc -c < "$P" 2>/dev/null || echo 0)
+		[ "$size" -lt "$MIN_SRC" ] && need_restore=1
+	fi
+	if [ "$need_restore" -eq 1 ]; then
+		cp -f "$SRC" "$P" && chmod 0755 "$P" && sync
+		logger -p daemon.warn -t mmdvm-dashboard-bc-guard "api.uc 异常，已从 api.uc.src 恢复源码" 2>/dev/null || :
+	fi
+	exit 0
+fi
+
+# 2) 源码副本损坏或缺失：只在当前 api.uc 本身是完好源码时才重建副本。
+#    绝不用残片或字节码覆盖副本，这正是历史故障（41 字节残片固化）的成因。
+if [ -f "$P" ] && ! is_bc "$P"; then
+	size=$(wc -c < "$P" 2>/dev/null || echo 0)
+	if [ "$size" -ge "$MIN_SRC" ]; then
+		cp -f "$P" "$SRC" && chmod 0755 "$SRC" && sync
+		logger -p daemon.warn -t mmdvm-dashboard-bc-guard "已从完好的 api.uc 重建源码副本" 2>/dev/null || :
+		exit 0
+	fi
+fi
+logger -p daemon.err -t mmdvm-dashboard-bc-guard "api.uc 与 api.uc.src 均不可用，需重新安装 mmdvm-dashboard" 2>/dev/null || :
+exit 0

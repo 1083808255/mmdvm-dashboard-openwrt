@@ -1,0 +1,8 @@
+{
+  "version": "V0.678",
+  "url": "https://gitee.com/xyinmaster/dashboard-ota/raw/main/dashboard-ax5-V0.678.tar.gz",
+  "sha256": "c3807e45b707456a0a667ef455d8961e13327f2a153255cdddd42da53b003dba",
+  "size": 174597,
+  "notes": "仪表盘更新 V0.678（ax5）",
+  "endpoints": ["auth","basic","calibration","configs","fw","lastheard","lhclear","live","log","luci","ota","page","ports","services","status","system","tg","wifi","xlxhosts"]
+}

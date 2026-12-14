@@ -1,0 +1,17 @@
+--- a/MMDVMNetwork.cpp
++++ b/MMDVMNetwork.cpp
+@@ -263,7 +263,13 @@
+ 	if (length <= 0)
+ 		return;
+ 
+-	if (!CUDPSocket::match(m_rptAddr, address)) {
++    // accept loopback injection from dmrstreamd (dashboard PTT, 127.0.0.1:62041)
++    bool fromStreamd = false;
++    if (address.ss_family == AF_INET) {
++        const struct sockaddr_in* sa = (const struct sockaddr_in*)&address;
++        fromStreamd = (ntohl(sa->sin_addr.s_addr) == INADDR_LOOPBACK && ntohs(sa->sin_port) == 62041U);
++    }
++    if (!fromStreamd && !CUDPSocket::match(m_rptAddr, address)) {
+ 		LogMessage("MMDVM packet received from an invalid source");
+ 		return;
+ 	}

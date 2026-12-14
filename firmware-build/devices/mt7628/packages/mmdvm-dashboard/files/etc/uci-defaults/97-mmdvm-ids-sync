@@ -1,0 +1,5 @@
+#!/bin/sh
+# 开机检查：库缺失时由 mmdvm-ids 服务下载（每日任务见 98）
+[ -x /etc/init.d/mmdvm-ids ] && /etc/init.d/mmdvm-ids enable >/dev/null 2>&1
+[ -x /etc/init.d/mmdvm-ch341 ] && /etc/init.d/mmdvm-ch341 enable >/dev/null 2>&1
+exit 0

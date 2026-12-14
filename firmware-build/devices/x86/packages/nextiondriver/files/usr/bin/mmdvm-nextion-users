@@ -1,0 +1,29 @@
+#!/bin/sh
+# 把 MMDVMHost 的精简呼号库转成 NextionDriver 的用户库格式
+#   输入：/etc/mmdvm/DMRIds.lite            （ID<TAB>CALLSIGN）
+#   输出：/etc/mmdvm/NextionDriver/users.csv （ID,CALLSIGN,CALLSIGN）
+# NextionDriver 默认要 7 列全量库（12MB，展开占几十 MB 内存），
+# 这里只给三列并配合 MMDVM.ini 里 DMRidName=3 使用，内存占用降到几 MB。
+# 精简库没有姓名，第三列用呼号占位，屏幕上显示呼号而不是空白。
+LITE=/etc/mmdvm/DMRIds.lite
+OUT=/etc/mmdvm/NextionDriver/users.csv
+TMP="$OUT.$$"
+
+mkdir -p /etc/mmdvm/NextionDriver 2>/dev/null
+
+[ -s "$LITE" ] || exit 0
+
+awk -F'\t' 'NF >= 2 && $1 ~ /^[0-9]+$/ && $2 != "" { print $1 "," $2 "," $2 }' "$LITE" > "$TMP" 2>/dev/null || {
+	rm -f "$TMP"
+	exit 0
+}
+
+# 行数异常偏少时保留旧库，避免上游同步中断把库清空
+n=$(wc -l < "$TMP" 2>/dev/null || echo 0)
+if [ "$n" -lt 1000 ] && [ -s "$OUT" ]; then
+	rm -f "$TMP"
+	exit 0
+fi
+
+mv -f "$TMP" "$OUT"
+exit 0

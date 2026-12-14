@@ -1,0 +1,80 @@
+#!/bin/sh
+# 本次开机的版本常量抓取（Host 版本 / 网关版本 / 热点板型号与固件）
+#
+# MMDVMHost 的 “MMDVMHost-YYYYMMDD is running” 与 “MMDVM protocol version: 1,
+# description: <板型>-v<固件> ...” 只在进程启动瞬间打印一次，而且只进 logd
+# 环形缓冲、不写日志文件；D 级日志几分钟就能把启动横幅冲出去。所以由 mmdvmhost
+# 的 init 在启动后立刻调用本脚本，抓到横幅就固化为本次开机的常量。
+#
+# 输出 /tmp/dashboard_boardinfo.json（tmpfs，重启自然失效）。
+# 注意：该文件可能由 api.uc 先写入（ucode 的 %J 输出带空格，形如 "type": ""），
+# 所以下面的匹配都允许冒号两侧有空白。
+
+OUT=/tmp/dashboard_boardinfo.json
+
+# 板型是三项里唯一必须靠横幅才能拿到的值：已经拿到就说明本次开机的常量已就绪。
+# 只判断文件存在是不够的——仪表盘可能先被访问，api.uc 会先写一份只有版本号的兜底值。
+if [ -s "$OUT" ] && grep -q '"type"[[:space:]]*:[[:space:]]*"[^"]' "$OUT" 2>/dev/null; then
+	exit 0
+fi
+
+# 保留已有值（api.uc 已写入的二进制兜底版本号），避免本轮没抓到就覆盖成空
+getval() { sed -n "s/.*\"$1\"[[:space:]]*:[[:space:]]*\"\([^\"]*\)\".*/\1/p" "$OUT" 2>/dev/null; }
+old_ver=$(getval ver)
+old_gw=$(getval gw)
+old_type=$(getval type)
+old_fw=$(getval fw)
+
+ver=""
+gw=""
+type=""
+fw=""
+
+# 最多盯 2 分钟：MMDVMHost 由 procd 紧接着拉起，横幅通常几秒内就出现；
+# 等到超时则退回二进制内嵌的构建日期
+i=0
+while [ "$i" -lt 60 ]; do
+	# 先落盘再 grep：直接管道给 grep/head 时 logread 会因 SIGPIPE 崩掉
+	logread >/tmp/.boardinfo.log 2>/dev/null
+	# 取完整匹配会带出 “ is running”，这里只保留版本号本身
+	ver=$(grep -o 'MMDVMHost-[0-9A-Za-z]* is running' /tmp/.boardinfo.log | sed -n 's/^\(MMDVMHost-[0-9A-Za-z]*\) .*/\1/p' | tail -1)
+	gw=$(grep -o 'DMRGateway-[0-9A-Za-z]* is starting' /tmp/.boardinfo.log | sed -n 's/^\(DMRGateway-[0-9A-Za-z]*\) .*/\1/p' | tail -1)
+	ln=$(grep -a 'MMDVM protocol version:' /tmp/.boardinfo.log | tail -1)
+	if [ -n "$ln" ]; then
+		# description 的第一个字段形如 MMDVM_HS_Dual_Hat-v1.5.2
+		type=$(printf '%s\n' "$ln" | sed -n 's/.*description: \([^ ]*\).*/\1/p')
+		case "$type" in
+			*-v*)
+				fw=${type#*-v}
+				type=${type%%-v*}
+				;;
+		esac
+	fi
+	# 网关重启时机不受控，横幅常常早已被冲出缓冲，不能等它：
+	# Host 与板型抓到就结束，网关缺了就退回二进制内嵌日期
+	[ -n "$ver" ] && [ -n "$type" ] && break
+	i=$((i + 1))
+	sleep 2
+done
+rm -f /tmp/.boardinfo.log
+
+# 本轮没抓到的值沿用上一轮（可能来自 api.uc 的兜底）
+[ -n "$ver" ] || ver="$old_ver"
+[ -n "$gw" ] || gw="$old_gw"
+[ -n "$type" ] || type="$old_type"
+[ -n "$fw" ] || fw="$old_fw"
+
+# 横幅已被冲出缓冲时（例如升级后没重启服务），退回二进制内嵌的构建日期
+if [ -z "$ver" ]; then
+	v=$(strings /usr/bin/MMDVMHost 2>/dev/null | grep -E '^20[0-9]{6}$' | head -1)
+	[ -n "$v" ] && ver="MMDVMHost-$v"
+fi
+if [ -z "$gw" ]; then
+	v=$(strings /usr/bin/DMRGateway 2>/dev/null | grep -E '^20[0-9]{6}$' | head -1)
+	[ -n "$v" ] && gw="DMRGateway-$v"
+fi
+
+[ -n "$ver$gw$type" ] || exit 0
+
+printf '{"ver":"%s","gw":"%s","type":"%s","fw":"%s","t":%s}\n' \
+	"$ver" "$gw" "$type" "$fw" "$(date +%s)" > "$OUT"

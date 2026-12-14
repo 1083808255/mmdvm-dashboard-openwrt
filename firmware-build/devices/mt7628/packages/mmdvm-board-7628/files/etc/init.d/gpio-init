@@ -1,0 +1,26 @@
+#!/bin/sh /etc/rc.common
+# 模块 17~20 脚对应 SoC io0~io3（DTS 已从 i2s 组释放为普通 GPIO）
+#   io0 / io3 ：保持输入，预留
+#   io1（全局 481）= STM32 BOOT0：默认输出低，正常从 Flash 启动
+#   io2（全局 482）= STM32 NRST ：默认输出高，不复位
+# 注意：全局号与 SoC 编号不同（bank0 base=480）：io0=480、io1=481、io2=482、io3=483
+START=19
+
+start() {
+	for n in 480 483; do
+		[ -d "/sys/class/gpio/gpio$n" ] || echo "$n" > /sys/class/gpio/export 2>/dev/null
+		echo in > "/sys/class/gpio/gpio$n/direction" 2>/dev/null
+	done
+	for n in 481 482; do
+		[ -d "/sys/class/gpio/gpio$n" ] || echo "$n" > /sys/class/gpio/export 2>/dev/null
+		echo out > "/sys/class/gpio/gpio$n/direction" 2>/dev/null
+	done
+	echo 0 > /sys/class/gpio/gpio481/value 2>/dev/null
+	echo 1 > /sys/class/gpio/gpio482/value 2>/dev/null
+}
+
+stop() {
+	for n in 480 481 482 483; do
+		[ -d "/sys/class/gpio/gpio$n" ] && echo "$n" > /sys/class/gpio/unexport 2>/dev/null
+	done
+}

@@ -1,0 +1,58 @@
+#!/bin/sh
+# 首次安装时创建 uhttpd 的 dashboard 站点（80 端口）+ 启用呼号库同步服务
+[ -f /etc/config/uhttpd ] || exit 0
+
+# 80 端口留给仪表盘：LuCI 主站点若仍在默认 80/443，改到 8080/8443
+if uci -q get uhttpd.main >/dev/null 2>&1; then
+	case " $(uci -q get uhttpd.main.listen_http) " in
+	*" 0.0.0.0:80 "*|*" [::]:80 "*)
+		uci set uhttpd.main.listen_http='0.0.0.0:8080'
+		uci add_list uhttpd.main.listen_http='[::]:8080'
+		;;
+	esac
+	case " $(uci -q get uhttpd.main.listen_https) " in
+	*" 0.0.0.0:443 "*|*" [::]:443 "*)
+		uci set uhttpd.main.listen_https='0.0.0.0:8443'
+		uci add_list uhttpd.main.listen_https='[::]:8443'
+		;;
+	esac
+	uci commit uhttpd
+fi
+
+if ! uci -q get uhttpd.dashboard >/dev/null 2>&1; then
+	uci set uhttpd.dashboard=uhttpd
+	uci set uhttpd.dashboard.home='/www-dash'
+	uci set uhttpd.dashboard.cgi_prefix='/api'
+	uci set uhttpd.dashboard.rfc1918_filter='0'
+	uci set uhttpd.dashboard.max_requests='6'
+	uci set uhttpd.dashboard.max_connections='100'
+	uci set uhttpd.dashboard.script_timeout='60'
+	uci set uhttpd.dashboard.network_timeout='30'
+	uci set uhttpd.dashboard.http_keepalive='20'
+	uci set uhttpd.dashboard.tcp_keepalive='1'
+fi
+
+# 80/443 由 nginx 接管（80 一律 301 到 https），uhttpd 只监听本机端口供反代
+case " $(uci -q get uhttpd.dashboard.listen_http) " in
+*" 127.0.0.1:8081 "*)
+	;;
+*)
+	uci -q delete uhttpd.dashboard.listen_http
+	uci add_list uhttpd.dashboard.listen_http='127.0.0.1:8081'
+	;;
+esac
+uci commit uhttpd
+
+# 80/443 由本包的 nginx 实例（mmdvm-tls 用 /etc/nginx/mmdvm.conf 启动）接管。
+# 官方 nginx 服务的配置同样监听 443，开机先启动会抢走端口，导致 mmdvm-tls 一直
+# bind 失败进入 crash loop，仪表盘 HTTPS 打不开，必须停用。
+if [ -x /etc/init.d/nginx ]; then
+	/etc/init.d/nginx stop >/dev/null 2>&1
+	/etc/init.d/nginx disable >/dev/null 2>&1
+fi
+
+[ -x /etc/init.d/mmdvm-radiowo ] && /etc/init.d/mmdvm-radiowo enable
+[ -x /etc/init.d/mmdvm-bg4esi ] && /etc/init.d/mmdvm-bg4esi enable
+[ -x /etc/init.d/mmdvm-tls ] && /etc/init.d/mmdvm-tls enable
+
+exit 0

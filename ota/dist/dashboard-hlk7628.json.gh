@@ -1,0 +1,8 @@
+{
+  "version": "V0.680",
+  "url": "https://ghproxy.net/https://raw.githubusercontent.com/1083808255/dashboard-ota/main/dashboard-hlk7628-V0.680.tar.gz",
+  "sha256": "b1bc03d26d94abe6079775872e8a0b19f24b4bf9009148b0653bf7169e31db10",
+  "size": 177275,
+  "notes": "V0.678：修复热点板类型/版本显示为空；系统信息按钮同排；呼号库两行显示与排版",
+  "endpoints": ["auth","basic","calibration","configs","fw","ids","lastheard","lhclear","live","livecfg","log","luci","ota","page","ports","services","status","system","tg","wifi","xlxhosts"]
+}

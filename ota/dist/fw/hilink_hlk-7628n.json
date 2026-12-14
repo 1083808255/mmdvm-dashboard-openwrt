@@ -1,0 +1,10 @@
+{
+    "version":  "V0.694",
+    "versionName":  "V0.694",
+    "board":  "hilink,hlk-7628n",
+    "target":  "ramips/mt76x8",
+    "url":  "https://gitee.com/xyinmaster/mmdvm-openwrt-ota/releases/download/fw-V0.694/7628-V0.694-squashfs-sysupgrade.bin",
+    "sha256":  "79511945dee5b0e0998f8c1f252f8387567ec5dd0a198ff08caabc4826e84385",
+    "size":  10421029,
+    "notes":  "仪表盘通联信息不再延迟显示\n新呼号出现时页面不再卡顿"
+}
