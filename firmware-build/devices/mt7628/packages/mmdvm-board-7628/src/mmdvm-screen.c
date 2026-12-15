@@ -980,8 +980,12 @@ static void dump_payload(rx_t *rx, int ms, const char *tag)
 }
 
 /*
- * 逐步诊断刷写握手：每发一条指令就把屏幕回的原字节打出来，
- * 用来区分「屏幕没收到指令」和「屏幕回了但不是 0x05」。
+ * 逐步诊断链路：每发一条只读指令就把屏幕回的原字节打出来，
+ * 用来区分「屏幕没收到指令」和「屏幕回了但不是预期值」。
+ *
+ * 这里绝不能发 whmi-wri：那是真正的下载握手，屏幕一应答 0x05 就进入下载态，
+ * 只认数据字节与 FF FF FF，所有文本指令全部失效，必须补发满 4096 字节才能退出。
+ * 旧版 diag 正是因此把屏幕打进了下载态。刷写握手本身由 cmd_flash() 覆盖，无需在此复现。
  */
 static int cmd_diag(int baud)
 {
@@ -996,16 +1000,12 @@ static int cmd_diag(int baud)
 	set_screen_baud(SCREEN_BAUD_DEF);
 	flush_rx(&rx, 100);
 
-	send_cmd(&rx, "bkcmd=0");
-	dump_payload(&rx, 600, "bkcmd=0");
+	/* bkcmd=3 让屏幕把执行结果也回传，便于判断指令到底有没有被接受 */
+	send_cmd(&rx, "bkcmd=3");
+	dump_payload(&rx, 600, "bkcmd=3");
 
-	send_cmd(&rx, "rest");
-	sleep(1);
-	dump_payload(&rx, 600, "rest");
-
-	/* 用小尺寸避免真的覆盖屏幕固件；只看握手应答 */
-	send_cmd(&rx, "whmi-wri 4096,115200,0");
-	dump_payload(&rx, 2000, "whmi-wri@115200");
+	send_cmd(&rx, "get sleep");
+	dump_payload(&rx, 800, "get sleep@115200");
 
 	if (baud != SCREEN_BAUD_DEF) {
 		if (set_screen_baud(baud) != 0) {
@@ -1014,11 +1014,13 @@ static int cmd_diag(int baud)
 			return 1;
 		}
 		flush_rx(&rx, 100);
-		dump_payload(&rx, 3000, "whmi-wri@target");
+		send_cmd(&rx, "get sleep");
+		dump_payload(&rx, 1500, "get sleep@target");
 	}
 
-	/* 收尾：无论屏幕停在哪都救回来 */
-	(void)recover_screen(&rx);
+	/* 收尾：UART2 回默认档，屏幕本体不动 */
+	set_screen_baud(SCREEN_BAUD_DEF);
+	flush_rx(&rx, 100);
 	close(g_fd);
 	return 0;
 }
