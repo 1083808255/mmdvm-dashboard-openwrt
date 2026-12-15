@@ -120,6 +120,7 @@ int RAWRXtail=0;
 #define DASH_MARK_CH   0x01
 
 int open_nextion_serial_port(char* devicename, long BAUD);
+void checkListeningSocket(void);
 
 
 
@@ -217,9 +218,26 @@ int checkDisplay(char *model) {
         screen_write((const unsigned char*)"\xFF\xFF\xFF",3);
         screen_write((const unsigned char*)"connect",7);
         screen_write((const unsigned char*)"\xFF\xFF\xFF",3);
-        usleep(134000);
-        r = screen_read((unsigned char*)&buffer[d],200);
-        if (r>0) { buffer[r]=0; d+=r; }
+
+        /* 等应答的同时必须主动泵收包。
+           modem 模式下屏幕字节经 MMDVMHost 的透传通道从 UDP 回来，
+           只有 checkListeningSocket() 会把它追加进 RAWRXbuffer。
+           本函数在主循环之前调用，若不在这里轮询，
+           screen_read() 永远读到空队列，三次 connect 全部超时，
+           日志就会稳定报 "No Nextion display found."。 */
+        r = 0;
+        {
+            int w;
+            for (w = 0; w < 25; w++) {
+                checkListeningSocket();
+                if (d >= 200) d = 0;
+                r = screen_read((unsigned char*)&buffer[d], 200 - d);
+                if (r > 0) break;
+                usleep(20000);
+            }
+        }
+        /* 数据写在 buffer[d] 起，终止符必须落在 d+r，不能是 r */
+        if (r>0) { d+=r; buffer[d]=0; }
         //comok <touch(1)/notouch(0)>,reserved,model,fw ver,mcu,s/n,flash size
         if (r>0) {
             //writelog(LOG_DEBUG,"Received %d bytes",r);
@@ -664,14 +682,26 @@ void checkListeningSocket(void) {
     }
     writelog(LOG_DEBUG," data=%s",buf);
 
-    /* 0x80 帧的 payload 就是屏幕串口上的原始字节，先原样存一份到裸队列：
+    /* payload 就是屏幕串口上的原始字节，先原样存一份到裸队列：
        刷 .tft 时屏幕只回单个 0x05，没有 FF FF FF 结束符，
-       下面的 ENDMRKR 切包逻辑收不到它，必须由 screen_read() 从这里取。 */
-    if ((numbytes > 1) && ((unsigned char)sockRXbuffertemp[sockRXtail] == 0x80)) {
-        int pn = numbytes - 1;
-        if (RAWRXtail + pn > (int)sizeof(RAWRXbuffer)) RAWRXtail = 0;
-        memcpy(RAWRXbuffer + RAWRXtail, &sockRXbuffertemp[sockRXtail + 1], pn);
-        RAWRXtail += pn;
+       下面的 ENDMRKR 切包逻辑收不到它，必须由 screen_read() 从这里取。
+
+       首字节是帧类型，两种都要认：
+         0x80 = 串口直通帧
+         0x90 = MMDVMHost 转发帧。MMDVMHost 收到 STM32 上行的 0x80 SERIAL_DATA
+                后，会重新打包成 0x90 前缀再发到本端口（见 Modem.cpp 的
+                "bring the Nextion Button Pushes back to life" 分支）。
+                只认 0x80 的话上行数据永远进不了裸队列，
+                checkDisplay() 三次 connect 全部超时，稳定报
+                "No Nextion display found."。 */
+    if (numbytes > 1) {
+        unsigned char frameType = (unsigned char)sockRXbuffertemp[sockRXtail];
+        if ((frameType == 0x80) || (frameType == 0x90)) {
+            int pn = numbytes - 1;
+            if (RAWRXtail + pn > (int)sizeof(RAWRXbuffer)) RAWRXtail = 0;
+            memcpy(RAWRXbuffer + RAWRXtail, &sockRXbuffertemp[sockRXtail + 1], pn);
+            RAWRXtail += pn;
+        }
     }
 
     if (numbytes>0) {
