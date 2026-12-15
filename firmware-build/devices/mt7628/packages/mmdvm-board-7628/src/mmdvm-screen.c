@@ -35,6 +35,7 @@
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <dirent.h>
 #include <string.h>
 #include <termios.h>
 #include <time.h>
@@ -119,6 +120,41 @@ static int write_all(const void *buf, size_t len);
 static int serial_set_baud(int fd, int baud);
 static int set_screen_rate(rx_t *rx, int baud);
 static void rx_push(rx_t *rx, const unsigned char *data, unsigned int len);
+
+/*
+ * 串口独占检查。
+ *
+ * /dev/ttyS1 是 MMDVMHost 与双工板通信的唯一通道。MMDVMHost 在跑时两边同时读写，
+ * 它周期性发出的 GET_STATUS 会被我们的帧挤掉，超过时限就报
+ * "No reply from the modem for some time, resetting it" 并复位双工板。
+ * 所以任何要动串口的子命令都先确认它没在跑，避免又把 modem 打复位。
+ */
+static int modem_busy(void)
+{
+	DIR *d = opendir("/proc");
+	if (d == NULL) return 0;
+
+	int found = 0;
+	struct dirent *e;
+	while (!found && (e = readdir(d)) != NULL) {
+		if (e->d_name[0] < '0' || e->d_name[0] > '9') continue;
+
+		char path[320];
+		snprintf(path, sizeof(path), "/proc/%s/comm", e->d_name);
+		FILE *f = fopen(path, "r");
+		if (f == NULL) continue;
+
+		char name[64];
+		name[0] = '\0';
+		if (fgets(name, sizeof(name), f) != NULL) {
+			name[strcspn(name, "\n")] = '\0';
+			if (strcmp(name, "MMDVMHost") == 0) found = 1;
+		}
+		fclose(f);
+	}
+	closedir(d);
+	return found;
+}
 
 static long now_ms(void)
 {
@@ -1060,6 +1096,16 @@ int main(int argc, char **argv)
 {
 	if (argc < 2) {
 		usage();
+		return 1;
+	}
+
+	/* 所有子命令都要独占 /dev/ttyS1，MMDVMHost 在跑就拒绝执行。
+	   仪表盘的刷写流程是先停服务再调本程序，而 procd 的 stop 是异步的，
+	   进程未必已经退干净，所以先等最多 3 秒再判定。 */
+	for (int i = 0; i < 30 && modem_busy(); i++) usleep(100000);
+	if (modem_busy()) {
+		fprintf(stderr, "mmdvm-screen: MMDVMHost is running, stop it first "
+			"(/etc/init.d/mmdvmhost stop)\n");
 		return 1;
 	}
 
