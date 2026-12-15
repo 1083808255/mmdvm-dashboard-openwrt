@@ -3652,6 +3652,11 @@ function fwStopSvc() {
 	sh("/etc/init.d/nextiondriver stop >/dev/null 2>&1");
 	sh("/etc/init.d/dmrgateway stop >/dev/null 2>&1");
 }
+function fwStartSvc() {
+	sh("/etc/init.d/nextiondriver start >/dev/null 2>&1");
+	sh("/etc/init.d/mmdvmhost start >/dev/null 2>&1");
+	sh("/etc/init.d/dmrgateway start >/dev/null 2>&1");
+}
 function fwFreeKb() {
 	let a = words(trim(sh("df -k /tmp 2>/dev/null | tail -1")));
 	return (length(a) >= 4) ? +a[3] : 0;
@@ -3812,6 +3817,8 @@ function cmdFw() {
    否则两边同时读写同一个 tty。 */
 const SCREEN_DIR   = "/tmp/screen-ota";
 const SCREEN_STATE = SCREEN_DIR + "/state.json";
+/* 刷写结束后后台回读屏幕信息的落盘位置 */
+const SCREEN_INFO  = SCREEN_DIR + "/info.txt";
 const DUPLEX_DIR   = "/tmp/duplex-ota";
 const DUPLEX_STATE = DUPLEX_DIR + "/state.json";
 const DUPLEX_IMAGE = "/usr/share/mmdvm/firmware/duplex_gpio_115200.bin";
@@ -3831,7 +3838,8 @@ function screenStateWrite(path, o) {
 	FS.writefile(path, sprintf("%J", o) + "\n");
 }
 /* 上传体统一为 { name: "原文件名", data: "<base64>" }（前端用 FileReader 转码）。
-   不用 multipart：后端 body() 只读一次原始请求体，没有解析器。 */
+   不用 multipart：后端 body() 只读一次原始请求体，没有解析器。
+   仅用于小文件（双工板 57KB）。大文件走 streamToFile()。 */
 function uploadSave(dir, name, maxKb) {
 	let d = body() ?? {};
 	let b64 = trim(sprintf("%s", d.data ?? ""));
@@ -3850,10 +3858,97 @@ function uploadSave(dir, name, maxKb) {
 	if (st == null || st.size <= 0) { FS.unlink(out); return fail("固件写入失败"); }
 	return st.size;
 }
+/* 大文件流式落盘：请求体是原始二进制（非 base64、非 JSON），
+   分块读 stdin 直接追加写文件，全程只占一个 64KB 缓冲。
+   /tmp 是 tmpfs，写进去的字节全占物理内存，而本机 available 只有几 MB，
+   所以 11MB 的 .tft 必须走这条路，且调用前必须先停掉通话服务腾内存。
+   返回写入字节数，失败返回错误对象。 */
+/* 丢弃请求体。
+   直接 return 而不读 stdin 时，uhttpd 继续往已退出的 CGI 写 body 会拿到 EPIPE，
+   表现为连接被重置（curl 报 56 / HTTP 000），前端只能看到网络错误而非我们返回的提示。
+   所以所有「拒收」分支都要先把 body 读空再回包。
+   只读不存，每次 64KB，不占内存。 */
+function drainStdin() {
+	while (true) {
+		let c = FS.stdin.read(65536);
+		if (c == null) break;
+		if (length(c) == 0) break;
+	}
+}
+
+function streamToFile(dir, name, maxKb) {
+	let out = dir + "/" + name;
+	sh("mkdir -p " + sq(dir));
+	FS.unlink(out);
+	let f = null;
+	try { f = FS.open(out, "w"); } catch (e) { return fail("无法创建固件文件"); }
+	if (f == null) return fail("无法创建固件文件");
+	let total = 0, limit = maxKb * 1024;
+	let err = null;
+	while (true) {
+		let c = FS.stdin.read(65536);
+		if (c == null) break;
+		let l = length(c);
+		if (l == 0) break;
+		total += l;
+		if (total > limit) { err = "固件文件过大（上限 " + maxKb + " KB）"; break; }
+		try { f.write(c); } catch (e) { err = "固件写入失败"; break; }
+	}
+	f.close();
+	if (err != null) { FS.unlink(out); return fail(err); }
+	if (total <= 0) { FS.unlink(out); return fail("固件文件为空"); }
+	let st = FS.stat(out);
+	if (st == null || st.size != total) { FS.unlink(out); return fail("固件写入不完整"); }
+	return total;
+}
 /* 运行时版本号：VERSION 文件形如 V0.694 */
 function dashVersionRaw() {
 	let v = trim(FS.readfile("/www-dash/VERSION") ?? "");
 	return length(v) ? v : "";
+}
+/* 解析屏幕型号与固件版本，三个来源按可靠性排序：
+   1. BOARDINFO：开机时 mmdvm-boardinfo 从 NextionDriver 日志抓到并固化，最可靠
+   2. info.txt：刚刷完由后台回读写入（服务停着、ttyS1 独占，能拿到 comok）
+   3. 直接扫当前 logread：兜底，日志被冲掉时可能拿不到
+   型号形如 TJC4832K035_011R，去掉末尾硬件后缀只留 TJC4832K035。 */
+function screenInfoRead(dir) {
+	let o = { model: "", fwver: "" };
+	let bi = null;
+	try { bi = json(FS.readfile(BOARDINFO) ?? ""); } catch (e) { bi = null; }
+	if (type(bi) == "object") {
+		o.model = trim(sprintf("%s", bi.screen ?? ""));
+		o.fwver = trim(sprintf("%s", bi.screenfw ?? ""));
+	}
+	if (length(o.model) && length(o.fwver)) return o;
+	let t = FS.readfile(dir + "/info.txt");
+	if (t != null) {
+		let m = match(t, /raw=([^\r\n]+)/);
+		if (m != null) {
+			/* 实测两种形态（comok 后可能是逗号也可能是空格，字段数差一位）：
+			     raw=comok,1,0,TJC4832K035_011R,159,61699,DB6948654F174431,33554432
+			     raw=comok 1,30614-0,TJC4832K035_011R,159,61699,...
+			   所以不按固定下标取：找带下划线的型号字段，紧随其后的数字就是版本。 */
+			let f = split(m[1], ",");
+			for (let i = 0; i < length(f); i++) {
+				let v = trim(f[i]);
+				if (match(v, /^[A-Za-z][A-Za-z0-9]*_[A-Za-z0-9]+$/) == null) continue;
+				o.model = substr(v, 0, index(v, "_"));
+				let nx = trim(replace(f[i + 1] ?? "", ".", ""));
+				if (match(nx, /^[0-9]+$/) != null) o.fwver = nx;
+				break;
+			}
+		}
+	}
+	if (length(o.model) && length(o.fwver)) return o;
+	/* 最后兜底：直接扫当前日志（仅在没有刷写记录、开机脚本也没抓到时才会走到） */
+	let lg = sh("logread | grep -aE 'Touch display model| FW [0-9]+, MCU' | tail -2");
+	if (length(lg)) {
+		let m = match(lg, /Touch display model ([^ \r\n]+)/);
+		if (m != null) o.model = substr(trim(m[1]), 0, index(trim(m[1]), "_"));
+		let v = match(lg, / FW ([0-9]+), MCU/);
+		if (v != null) o.fwver = trim(v[1]);
+	}
+	return o;
 }
 /* 读后台刷写任务的结果：rc.txt 存在即结束，0 为成功。
    进度按后台日志里的 progress=<n> 行取（屏幕刷写每 5% 打一行）。 */
@@ -3873,40 +3968,102 @@ function flashStatus(dir, extra) {
 	if (phase == "writing") {
 		let lg = FS.readfile(dir + "/log.txt");
 		if (lg != null) {
+			/* 带 g 的 match 返回全部匹配，每个匹配是 [整串, 捕获组] 数组；
+			   只有一个匹配时部分 ucode 版本直接返回该数组。两种形状都要兼容。
+			   取最后一个匹配即为最新进度（日志每 5% 追加一行）。 */
 			let m = match(lg, /progress=([0-9]+)/g);
-			if (m != null) got = +(type(m[1]) == "array" ? m[1][0] : m[1]);
+			if (m != null) {
+				let last = (type(m[0]) == "array") ? m[length(m) - 1] : m;
+				let v = (type(last) == "array") ? last[1] : last;
+				/* 只接受纯数字串：取不到时保持 0，避免 NaN 传到前端 */
+				if (type(v) == "string" && match(v, /^[0-9]+$/) != null) got = +v;
+				else if (type(v) == "int" || type(v) == "double") got = v;
+			}
 		}
 	}
+	/* 版本与型号一律取屏幕实际应答，不再回仪表盘版本 */
+	let info = screenInfoRead(dir);
+	/* 完成态没有日志进度可读（rc.txt 一出现就不再解析日志），直接给 100 */
+	if (phase == "done") got = 100;
 	let o = { ok: true, phase: phase, error: trim(s.error ?? ""), file: trim(s.file ?? ""),
-		size: +(s.total ?? 0), pct: got, baud: +(s.baud ?? 115200), version: dashVersionRaw(), started: +(s.started ?? 0) };
+		size: +(s.total ?? 0), pct: got, baud: +(s.baud ?? 512000),
+		version: info.fwver, model: info.model, started: +(s.started ?? 0) };
 	if (extra != null) for (let k in extra) o[k] = extra[k];
 	return o;
 }
 function cmdScreen() {
 	let q = qs();
 	let act = q.act ?? "status";
-	if (act == "status") return out(flashStatus(SCREEN_DIR, null));
+	if (act == "status") {
+		/* 兜底：prep 之后前端若没接着上传（关标签页、断网），服务会一直停着。
+		   超过 600 秒还没进入 writing 就自动把服务拉回来并释放锁。
+		   阈值必须大于弱网下 11MB 上传耗时，否则会在上传途中误恢复服务。 */
+		let s0 = screenStateRead(SCREEN_STATE);
+		if (trim(s0.phase ?? "") == "preparing" && time() - +(s0.started ?? 0) > 600) {
+			fwStartSvc();
+			screenStateWrite(SCREEN_STATE, { phase: "", total: 0, got: 0, baud: 512000,
+				file: "", started: 0, error: "", fwver: "", model: "" });
+			sh("rm -f " + sq(SCREEN_DIR + "/fw.tft"));
+			inFlightDone("screenwrite");
+		}
+		return out(flashStatus(SCREEN_DIR, null));
+	}
 	if (method != "POST") return fail("需要 POST");
-	if (inFlight("screenwrite", 900)) return fail("屏幕刷写正在进行，请稍后重试");
-	if (act != "upload") { inFlightDone("screenwrite"); return fail("未知操作"); }
-	let total = uploadSave(SCREEN_DIR, "fw.tft", 8192);
-	if (type(total) != "int") { inFlightDone("screenwrite"); return total; }
-	let d = body() ?? {};
-	let name = trim(sprintf("%s", d.name ?? "firmware.tft"));
-	if (!length(name)) name = "firmware.tft";
-	/* 屏幕侧波特率由用户在弹窗里选，只接受白名单，其余一律按 115200 处理。
-	   主机口 ttyS1 恒为 115200，改的是 STM32 的 UART2；刷完 mmdvm-screen
-	   自己会把屏幕口恢复成 115200。 */
-	let baud = int(d.baud ?? 115200);
-	if (!(baud == 115200 || baud == 230400 || baud == 512000)) baud = 115200;
-	screenStateWrite(SCREEN_STATE, { phase: "writing", total: total, got: 0, baud: baud,
-		file: name, started: time(), error: "" });
-	sh("rm -f " + sq(SCREEN_DIR + "/rc.txt") + " " + sq(SCREEN_DIR + "/log.txt"));
+	/* prep：点「开始刷写」后先停通话服务腾内存，再让前端传文件。
+	   必须在收请求体之前停：/tmp 是 tmpfs，11MB 固件全占物理内存，
+	   本机 available 只有几 MB，服务不停必然 OOM 死机。
+	   这里抢到单飞锁后由 upload 接手，锁一直持有到后台刷写结束。 */
+	if (act == "prep") {
+		if (inFlight("screenwrite", 900)) return fail("屏幕刷写正在进行，请稍后重试");
+		fwStopSvc();
+		screenStateWrite(SCREEN_STATE, { phase: "preparing", total: 0, got: 0, baud: 512000,
+			file: "", started: time(), error: "", fwver: "", model: "" });
+		return out({ ok: true, phase: "preparing", free: fwFreeKb() });
+	}
+	/* cancel：上传失败或用户中途放弃时把刚停的服务拉回来，并释放单飞锁 */
+	if (act == "cancel") {
+		fwStartSvc();
+		screenStateWrite(SCREEN_STATE, { phase: "", total: 0, got: 0, baud: 512000,
+			file: "", started: 0, error: "", fwver: "", model: "" });
+		sh("rm -f " + sq(SCREEN_DIR + "/fw.tft"));
+		inFlightDone("screenwrite");
+		return out({ ok: true, phase: "" });
+	}
+	if (act != "upload") { drainStdin(); return fail("未知操作"); }
+	/* 锁已由 prep 抢到，这里不再抢，只校验流程确实走过 prep：
+	   跳过 prep 直接上传时服务还在跑，11MB 落 /tmp 必然 OOM 死机。
+	   拒收前必须把 body 读空，否则客户端只会看到连接重置。 */
+	let cur = screenStateRead(SCREEN_STATE);
+	if (trim(cur.phase ?? "") != "preparing") {
+		drainStdin();
+		return fail("请先点击「开始刷写」");
+	}
+	/* 服务在 prep 里已经停了；这里只做兜底 */
 	fwStopSvc();
-	/* 外层重定向必须在后台子 shell 之外：popen 会持有管道写端，
-	   内层重定向会让 sh() 一直等到刷写结束（台账 062/063） */
+	/* 请求体是原始二进制，流式落盘，全程只占 64KB 缓冲 */
+	let total = streamToFile(SCREEN_DIR, "fw.tft", 16384);
+	if (type(total) != "int") {
+		sh("rm -f " + sq(SCREEN_DIR + "/fw.tft"));
+		fwStartSvc();
+		screenStateWrite(SCREEN_STATE, { phase: "", total: 0, got: 0, baud: 512000,
+			file: "", started: 0, error: "", fwver: "", model: "" });
+		inFlightDone("screenwrite");
+		return total;
+	}
+	/* 屏幕侧波特率固定 512000，不再由用户选择：
+	   实测 11MB 固件在 512000 下约 300 秒，115200 要 20 分钟以上。 */
+	let baud = 512000;
+	screenStateWrite(SCREEN_STATE, { phase: "writing", total: total, got: 0, baud: baud,
+		file: "fw.tft", started: time(), error: "", fwver: "", model: "" });
+	sh("rm -f " + sq(SCREEN_DIR + "/rc.txt") + " " + sq(SCREEN_DIR + "/log.txt"));
+	/* 刷完立刻回读屏幕固件信息：此刻服务还没起，ttyS1 独占，
+	   mmdvm-screen model 才能拿到 comok 应答。结果写 info.txt 供状态接口解析。
+	   屏幕刷完会自行重启，需要等它起来再问，所以先 sleep 再读，失败重试三次。 */
 	sh("( /usr/bin/mmdvm-screen flash " + sq(SCREEN_DIR + "/fw.tft") + " " + baud + " > " + sq(SCREEN_DIR + "/log.txt")
 		+ " 2>&1; echo $? > " + sq(SCREEN_DIR + "/rc.txt")
+		+ "; rm -f " + sq(SCREEN_INFO)
+		+ "; for i in 1 2 3 4 5; do sleep 3; /usr/bin/mmdvm-screen model > " + sq(SCREEN_INFO) + " 2>&1"
+		+ "; grep -q 'reply=comok' " + sq(SCREEN_INFO) + " && break; done"
 		+ "; /etc/init.d/nextiondriver start >/dev/null 2>&1; /etc/init.d/mmdvmhost start >/dev/null 2>&1; /etc/init.d/dmrgateway start >/dev/null 2>&1"
 		+ "; rm -rf " + sq(lockDir("screenwrite")) + " ) </dev/null >/dev/null 2>&1 &");
 	return out({ ok: true, phase: "writing", total: total, baud: baud });

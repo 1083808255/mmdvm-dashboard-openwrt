@@ -2571,20 +2571,12 @@ html[data-theme="dark"]{color-scheme:dark}
     <div class="um-head">串口屏固件刷写</div>
     <div class="um-body" style="white-space:normal">
       <p style="margin:0 0 12px">选择淘晶弛工程量产文件（.tft）写入串口屏。刷写期间设备与屏幕的通信中断，通话服务暂停，结束后自动恢复。</p>
-      <div id="screen-info" style="color:var(--muted);line-height:1.7;white-space:pre-line">当前固件：读取中…</div>
-      <div style="display:flex;align-items:center;gap:10px;margin-top:10px">
-        <label for="screen-baud" style="flex:none">刷写波特率</label>
-        <select id="screen-baud" class="inp" style="flex:1;min-width:0">
-          <option value="115200" selected>115200（默认）</option>
-          <option value="230400">230400</option>
-          <option value="512000">512000</option>
-        </select>
-      </div>
-      <div style="color:var(--faint);font-size:12.5px;line-height:1.6;margin-top:6px">波特率越高刷写越快，需屏幕固件支持；刷写结束后链路自动恢复 115200。</div>
+      <div id="screen-info" style="color:var(--muted);line-height:1.7;white-space:pre-line">当前屏幕固件：读取中…</div>
       <input type="file" id="screen-file" accept=".tft,.TFT" style="display:none">
       <div id="screen-bar" style="display:none;height:6px;background:var(--border);border-radius:4px;margin:10px 0;overflow:hidden"><i style="display:block;height:100%;width:0%;background:var(--accent);transition:width .3s"></i></div>
     </div>
     <div class="um-foot" style="flex-wrap:wrap">
+      <button class="btn" id="screen-online" type="button" disabled title="在线固件功能待启用">在线固件</button>
       <button class="btn" id="screen-pick" type="button">选择 .tft 文件</button>
       <button class="btn primary" id="screen-action" type="button" disabled>开始刷写</button>
       <button class="btn" id="screen-close" type="button">关闭</button>
@@ -7958,9 +7950,11 @@ function flashInfo(prefix, t, bad){
   el.style.color = bad ? 'var(--red)' : 'var(--text)';
 }
 function screenInfoText(j){
-  return '当前仪表盘版本：' + ((j && j.version) || '—') +
-    '\n刷写波特率：' + screenBaud() + '（结束后自动恢复 115200）' +
-    (screenFile ? '\n已选择：' + screenFile.name + '（' + fwFmtSize(screenFile.size) + '）' : '\n尚未选择文件。');
+  const ver = (j && j.version) ? ('V' + j.version) : '';
+  const model = (j && j.model) || '';
+  let t = '当前屏幕固件：' + (ver || '未知') + (model ? '（' + model + '）' : '');
+  t += screenFile ? '\n已选择：' + screenFile.name + '（' + fwFmtSize(screenFile.size) + '）' : '\n尚未选择文件。';
+  return t;
 }
 function duplexInfoText(j){
   return '当前仪表盘版本：' + ((j && j.version) || '—') +
@@ -7989,10 +7983,12 @@ async function screenInit(){
   let j = null;
   try{ j = await api('/api/screen?act=status'); }catch(e){ return null; }
   if(!j || !j.ok) return null;
-  if(j.phase === 'writing'){ flashRow('radio-screen', null, '刷写中 ' + (j.pct || 0) + '%', 'var(--amber)'); screenBusy = true; }
-  else if(j.phase === 'done'){ flashRow('radio-screen', null, '已刷写', 'var(--green)'); screenBusy = false; }
-  else if(j.phase === 'error'){ flashRow('radio-screen', null, '上次失败', 'var(--red)'); screenBusy = false; }
-  else { flashRow('radio-screen', null, '', 'var(--muted)'); screenBusy = false; }
+  /* 版本列显示屏幕实际应答的固件版本与型号（原来这里传 null，会永远停在「读取中…」） */
+  const ver = j.version ? ('V' + j.version + (j.model ? '（' + j.model + '）' : '')) : '未知';
+  if(j.phase === 'writing'){ flashRow('radio-screen', ver, '刷写中 ' + (j.pct || 0) + '%', 'var(--amber)'); screenBusy = true; }
+  else if(j.phase === 'done'){ flashRow('radio-screen', ver, '已刷写', 'var(--green)'); screenBusy = false; }
+  else if(j.phase === 'error'){ flashRow('radio-screen', ver, '上次失败', 'var(--red)'); screenBusy = false; }
+  else { flashRow('radio-screen', ver, '', 'var(--muted)'); screenBusy = false; }
   if($('#screenModal').classList.contains('show')){
     flashInfo('screen', screenInfoText(j));
     screenBtn(screenBusy || !screenFile);
@@ -8018,11 +8014,10 @@ async function duplexInit(){
 }
 async function openScreenModal(){
   const m = $('#screenModal'); if(!m) return;
-  const sel = $('#screen-baud'); if(sel) sel.value = '115200';
   m.classList.add('show');
   flashInfo('screen', '读取中…');
   const j = await screenInit();
-  if(j && j.phase === 'done') flashInfo('screen', '上次刷写已完成：' + (j.file || ''));
+  if(j && j.phase === 'done') flashInfo('screen', '上次刷写已完成。\n' + screenInfoText(j));
   if(j && j.phase === 'error') flashInfo('screen', '上次刷写失败：' + (j.error || '未知原因') + '\n通话服务已尝试恢复。', true);
 }
 async function openDuplexModal(){
@@ -8045,28 +8040,30 @@ function screenStartPoll(){
     try{
       const j = await api('/api/screen?act=status');
       if(!alive()) return;
+      const ver = (j && j.version) ? ('V' + j.version + (j.model ? '（' + j.model + '）' : '')) : '未知';
       if(!j || j.ok === false) bad = true;
       else if(j.phase === 'writing'){
         keep = true;
         const pct = j.pct || 0;
         flashBar('screen', pct);
         flashInfo('screen', '正在刷写串口屏固件… ' + pct + '%\n刷写期间通话服务已暂停，完成后自动恢复。');
-        flashRow('radio-screen', null, '刷写中 ' + pct + '%', 'var(--amber)');
+        flashRow('radio-screen', ver, '刷写中 ' + pct + '%', 'var(--amber)');
         screenBtn(true, '刷写中…');
       }else if(j.phase === 'done'){
         screenBusy = false;
         flashBar('screen', 100);
-        flashInfo('screen', '刷写完成，串口屏已运行新固件。\n若屏幕无显示，请断电重启一次。');
-        flashRow('radio-screen', null, '已刷写', 'var(--green)');
+        flashInfo('screen', '刷写完成，串口屏已运行新固件。\n' + screenInfoText(j) + '\n若屏幕无显示，请断电重启一次。');
+        flashRow('radio-screen', ver, '已刷写', 'var(--green)');
         screenBtn(false, '开始刷写');
       }else if(j.phase === 'error'){
         screenBusy = false;
         flashBar('screen', null);
         flashInfo('screen', '刷写失败：' + (j.error || '未知原因') + '\n通话服务已尝试恢复，请检查接线后重试。', true);
-        flashRow('radio-screen', null, '上次失败', 'var(--red)');
+        flashRow('radio-screen', ver, '上次失败', 'var(--red)');
         screenBtn(false, '重试');
       }else{
         screenBusy = false;
+        flashRow('radio-screen', ver, '', 'var(--muted)');
         screenBtn(false, '开始刷写');
       }
     }catch(e){ bad = true; }
@@ -8135,29 +8132,47 @@ function duplexStartPoll(){
   };
   tick();
 }
-function screenBaud(){
-  const el = $('#screen-baud');
-  const v = el ? parseInt(el.value, 10) : 115200;
-  return (v === 115200 || v === 230400 || v === 512000) ? v : 115200;
+/* 屏幕刷写波特率固定 512000，不再提供选择。
+   实测 11MB 的 .tft 在此速率下约 5 分钟，115200 需 20 分钟以上。 */
+const SCREEN_BAUD = 512000;
+/* 预计耗时：按 512000 下的实测吞吐估算（11,189,744 字节约 300 秒）。 */
+function screenEta(size){
+  const sec = Math.max(60, Math.round(size / 37300));
+  const m = Math.round(sec / 60);
+  return m < 1 ? '约 1 分钟' : ('约 ' + m + ' 分钟');
 }
 async function screenAction(){
   if(PREVIEW){ toast('预览模式：不会刷写固件'); return; }
   if(!screenFile){ toast('请先选择 .tft 文件'); return; }
-  const baud = screenBaud();
-  if(!(await uiConfirm('将把 ' + screenFile.name + '（' + fwFmtSize(screenFile.size) + '）以 ' + baud + ' 波特率刷入串口屏。\n刷写期间通话服务暂停，过程请勿断电。是否继续？',
+  /* 先弹预计时间，用户确认后才动服务；取消则什么都不改 */
+  if(!(await uiConfirm('即将把 ' + screenFile.name + '（' + fwFmtSize(screenFile.size) + '）刷入串口屏。\n\n预计需要 ' + screenEta(screenFile.size) + '。\n刷写期间通话服务会停止，屏幕会短暂无显示，过程请勿断电。\n\n是否继续？',
       { title: '串口屏固件刷写', okText: '开始刷写' }))) return;
-  screenBtn(true, '上传中…');
-  flashInfo('screen', '正在上传固件…');
-  let started = false;
+  screenBtn(true, '准备中…');
+  flashInfo('screen', '正在停止通话服务并释放内存…');
+  flashBar('screen', 0);
+  let prepped = false;
   try{
-    const b64 = await fileToB64(screenFile);
+    /* 关键：先停服务腾出物理内存，再传文件。
+       /tmp 是 tmpfs，11MB 固件全占内存，服务不停必然 OOM 死机。 */
+    const p = await apiFetch('/api/screen?act=prep', { method:'POST' }, 30000);
+    if(!p || p.ok === false){ flashInfo('screen', (p && p.error) || '无法停止通话服务', true); screenBtn(false, '重试'); return; }
+    prepped = true;
+    screenBtn(true, '上传中…');
+    flashInfo('screen', '正在上传固件…');
+    /* 原始二进制流式上传，后端分块落盘，峰值内存只有 64KB */
     const j = await apiFetch('/api/screen?act=upload',
-      { method:'POST', headers:{ 'Content-Type':'application/json' },
-        body: JSON.stringify({ name: screenFile.name, data: b64, baud: baud }) }, 180000);
-    if(j && j.ok){ started = true; screenBusy = true; screenFails = 0; screenStartPoll(); }
-    else flashInfo('screen', (j && j.error) || '上传失败', true);
-  }catch(e){ flashInfo('screen', '上传失败：' + (e.message || e), true); }
-  finally{ if(!started) screenBtn(false, '重试'); }
+      { method:'POST', headers:{ 'Content-Type':'application/octet-stream' }, body: screenFile }, 300000);
+    if(j && j.ok){ screenBusy = true; screenFails = 0; screenStartPoll(); }
+    else { flashInfo('screen', (j && j.error) || '上传失败', true); screenBtn(false, '重试'); }
+  }catch(e){
+    flashInfo('screen', '上传失败：' + (e.message || e), true);
+    screenBtn(false, '重试');
+  }finally{
+    /* 上传阶段出错时必须把服务拉回来，否则设备一直处于停服状态 */
+    if(prepped && !screenBusy){
+      try{ await apiFetch('/api/screen?act=cancel', { method:'POST' }, 30000); }catch(e){}
+    }
+  }
 }
 async function duplexAction(){
   if(PREVIEW){ toast('预览模式：不会刷写固件'); return; }
@@ -8188,8 +8203,9 @@ function bindScreenModal(){
     screenBtn(screenBusy || !screenFile);
     screenInit();
   });
-  const sel = $('#screen-baud');
-  if(sel) sel.addEventListener('change', ()=>{ screenInit(); });
+  /* 「在线固件」按钮当前禁用，占位待启用 */
+  const onl = $('#screen-online');
+  if(onl) onl.addEventListener('click', ()=>{ toast('在线固件功能尚未开放'); });
   $('#screen-action').addEventListener('click', screenAction);
 }
 function bindDuplexModal(){

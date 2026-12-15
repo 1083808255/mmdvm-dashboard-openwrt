@@ -24,11 +24,15 @@ old_ver=$(getval ver)
 old_gw=$(getval gw)
 old_type=$(getval type)
 old_fw=$(getval fw)
+old_screen=$(getval screen)
+old_screenfw=$(getval screenfw)
 
 ver=""
 gw=""
 type=""
 fw=""
+screen=""
+screenfw=""
 
 # 最多盯 2 分钟：MMDVMHost 由 procd 紧接着拉起，横幅通常几秒内就出现；
 # 等到超时则退回二进制内嵌的构建日期
@@ -50,6 +54,17 @@ while [ "$i" -lt 60 ]; do
 				;;
 		esac
 	fi
+	# 串口屏型号与固件版本：NextionDriver 探测成功后打印
+	#   Touch display model TJC4832K035_011R
+	#   FW 159, MCU 61699
+	# 型号去掉末尾的 _011R 之类的硬件后缀，只留 TJC4832K035
+	if [ -z "$screen" ]; then
+		m=$(grep -a 'Touch display model' /tmp/.boardinfo.log | tail -1 | sed -n 's/.*Touch display model \([^ ]*\).*/\1/p')
+		[ -n "$m" ] && screen=${m%%_*}
+	fi
+	if [ -z "$screenfw" ]; then
+		screenfw=$(grep -a ' FW [0-9]*, MCU' /tmp/.boardinfo.log | tail -1 | sed -n 's/.* FW \([0-9]*\), MCU.*/\1/p')
+	fi
 	# 网关重启时机不受控，横幅常常早已被冲出缓冲，不能等它：
 	# Host 与板型抓到就结束，网关缺了就退回二进制内嵌日期
 	[ -n "$ver" ] && [ -n "$type" ] && break
@@ -63,6 +78,8 @@ rm -f /tmp/.boardinfo.log
 [ -n "$gw" ] || gw="$old_gw"
 [ -n "$type" ] || type="$old_type"
 [ -n "$fw" ] || fw="$old_fw"
+[ -n "$screen" ] || screen="$old_screen"
+[ -n "$screenfw" ] || screenfw="$old_screenfw"
 
 # 横幅已被冲出缓冲时（例如升级后没重启服务），退回二进制内嵌的构建日期
 if [ -z "$ver" ]; then
@@ -76,5 +93,5 @@ fi
 
 [ -n "$ver$gw$type" ] || exit 0
 
-printf '{"ver":"%s","gw":"%s","type":"%s","fw":"%s","t":%s}\n' \
-	"$ver" "$gw" "$type" "$fw" "$(date +%s)" > "$OUT"
+printf '{"ver":"%s","gw":"%s","type":"%s","fw":"%s","screen":"%s","screenfw":"%s","t":%s}\n' \
+	"$ver" "$gw" "$type" "$fw" "$screen" "$screenfw" "$(date +%s)" > "$OUT"
