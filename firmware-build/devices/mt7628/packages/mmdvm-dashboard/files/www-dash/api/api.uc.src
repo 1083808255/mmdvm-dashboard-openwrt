@@ -1911,7 +1911,9 @@ function cmdStatus() {
 			let s = trim(sh("strings /usr/bin/DMRGateway 2>/dev/null | grep -E '^20[0-9]{6}$' | head -1"));
 			if (length(s)) gwVer = "DMRGateway-" + s;
 		}
-		/* 写回前复查一次：开机抓取脚本可能刚写入含板型的完整数据，不能覆盖掉 */
+		/* 写回前复查一次：开机抓取脚本可能刚写入含板型的完整数据，不能覆盖掉。
+		   screen/screenfw 只有开机抓取脚本会写，这里必须原样带过去，
+		   否则本次写回会把已抓到的屏幕型号抹成空（台账 098）。 */
 		let cur = null;
 		try { cur = json(FS.readfile(BOARDINFO) ?? ""); } catch (e) { cur = null; }
 		if (type(cur) != "object") cur = null;
@@ -1919,6 +1921,8 @@ function cmdStatus() {
 			ver: ver, gw: gwVer,
 			type: length(modemType) ? modemType : trim(sprintf("%s", (cur ?? {}).type ?? "")),
 			fw: length(modemFw) ? modemFw : trim(sprintf("%s", (cur ?? {}).fw ?? "")),
+			screen: trim(sprintf("%s", (cur ?? {}).screen ?? "")),
+			screenfw: trim(sprintf("%s", (cur ?? {}).screenfw ?? "")),
 			t: time()
 		};
 		if (length(nv.ver) && (cur == null
