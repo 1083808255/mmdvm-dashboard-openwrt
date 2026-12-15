@@ -436,13 +436,21 @@ void handleButton(int received) {
     response=0;
     if (received>1) {
         {
-            sprintf(text,"RX: %d (",received);
+            /* received 最大可到 511（recvfrom 一次 512 字节），
+               原来无长度限制地往 text[150] 里 sprintf 十六进制串，
+               超过约 46 字节就会踩坏栈、直接 SIGBUS/SIGSEGV。
+               这里按剩余空间截断，超出部分用 ".." 表示。 */
+            size_t tl;
             int i;
+            snprintf(text, sizeof(text), "RX: %d (", received);
             for (i=0; i<received; i++) {
-                sprintf(&text[strlen(text)], "%02X ",RXbuffer[i]);
+                tl = strlen(text);
+                if (tl + 4 >= sizeof(text)) { strcat(text, ".."); break; }
+                snprintf(&text[tl], sizeof(text)-tl, "%02X ", RXbuffer[i]);
             }
-            sprintf(&text[strlen(text)], ")");
-            writelog(LOG_DEBUG,text);
+            tl = strlen(text);
+            if (tl + 2 < sizeof(text)) strcat(text, ")");
+            writelog(LOG_DEBUG, "%s", text);
         }
         if (RXbuffer[0]==42) {
             if (received==3) writelog(LOG_NOTICE,"Received command 0x%02X/%d",RXbuffer[1],RXbuffer[2]);
@@ -565,6 +573,11 @@ void handleButton(int received) {
 
 
 void checkSerial(void) {
+    /* modem 模式下 fd2=-1（屏幕走 MMDVM 透传，不直连串口）。
+       FD_SET(-1) 会写到 fd_set 数组的 -1 位，越界破坏栈，进程随即 SIGBUS；
+       这条路径在进入主循环后每轮都会走到，所以必须在这里挡住。 */
+    if (fd2 < 0) return;
+
     fd_set fds;
     FD_ZERO(&fds);
     FD_SET(fd2, &fds);

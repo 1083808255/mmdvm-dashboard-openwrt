@@ -105,6 +105,10 @@ cat > "$WORKDIR/files/etc/sysupgrade.conf" <<'SYSKEEP'
 /etc/mmdvm/MMDVM.ini
 /etc/mmdvm/DMRGateway.ini
 /etc/NextionDriver.ini
+## NextionDriver 的组列表与用户库：groups.txt 由 ipk 提供但会被 overlay 覆盖删除，
+## users.csv 是 17MB 的呼号库，重建要重新下载，必须保留
+/etc/NextionDriver/groups.txt
+/etc/NextionDriver/users.csv
 ## 呼号库（约 10.4MB）：重建代价极高，保留
 /etc/mmdvm/dashboard_ids.cache
 /etc/mmdvm/dashboard_ids_by_call

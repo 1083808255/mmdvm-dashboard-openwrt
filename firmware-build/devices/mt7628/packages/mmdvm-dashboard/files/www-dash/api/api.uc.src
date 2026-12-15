@@ -3878,7 +3878,7 @@ function flashStatus(dir, extra) {
 		}
 	}
 	let o = { ok: true, phase: phase, error: trim(s.error ?? ""), file: trim(s.file ?? ""),
-		size: +(s.total ?? 0), pct: got, version: dashVersionRaw(), started: +(s.started ?? 0) };
+		size: +(s.total ?? 0), pct: got, baud: +(s.baud ?? 115200), version: dashVersionRaw(), started: +(s.started ?? 0) };
 	if (extra != null) for (let k in extra) o[k] = extra[k];
 	return o;
 }
@@ -3891,19 +3891,25 @@ function cmdScreen() {
 	if (act != "upload") { inFlightDone("screenwrite"); return fail("未知操作"); }
 	let total = uploadSave(SCREEN_DIR, "fw.tft", 8192);
 	if (type(total) != "int") { inFlightDone("screenwrite"); return total; }
-	let name = trim(sprintf("%s", (body() ?? {}).name ?? "firmware.tft"));
+	let d = body() ?? {};
+	let name = trim(sprintf("%s", d.name ?? "firmware.tft"));
 	if (!length(name)) name = "firmware.tft";
-	screenStateWrite(SCREEN_STATE, { phase: "writing", total: total, got: 0,
+	/* 屏幕侧波特率由用户在弹窗里选，只接受白名单，其余一律按 115200 处理。
+	   主机口 ttyS1 恒为 115200，改的是 STM32 的 UART2；刷完 mmdvm-screen
+	   自己会把屏幕口恢复成 115200。 */
+	let baud = int(d.baud ?? 115200);
+	if (!(baud == 115200 || baud == 230400 || baud == 512000)) baud = 115200;
+	screenStateWrite(SCREEN_STATE, { phase: "writing", total: total, got: 0, baud: baud,
 		file: name, started: time(), error: "" });
 	sh("rm -f " + sq(SCREEN_DIR + "/rc.txt") + " " + sq(SCREEN_DIR + "/log.txt"));
 	fwStopSvc();
 	/* 外层重定向必须在后台子 shell 之外：popen 会持有管道写端，
 	   内层重定向会让 sh() 一直等到刷写结束（台账 062/063） */
-	sh("( /usr/bin/mmdvm-screen flash " + sq(SCREEN_DIR + "/fw.tft") + " 115200 > " + sq(SCREEN_DIR + "/log.txt")
+	sh("( /usr/bin/mmdvm-screen flash " + sq(SCREEN_DIR + "/fw.tft") + " " + baud + " > " + sq(SCREEN_DIR + "/log.txt")
 		+ " 2>&1; echo $? > " + sq(SCREEN_DIR + "/rc.txt")
 		+ "; /etc/init.d/nextiondriver start >/dev/null 2>&1; /etc/init.d/mmdvmhost start >/dev/null 2>&1; /etc/init.d/dmrgateway start >/dev/null 2>&1"
 		+ "; rm -rf " + sq(lockDir("screenwrite")) + " ) </dev/null >/dev/null 2>&1 &");
-	return out({ ok: true, phase: "writing", total: total });
+	return out({ ok: true, phase: "writing", total: total, baud: baud });
 }
 function cmdDuplex() {
 	let q = qs();

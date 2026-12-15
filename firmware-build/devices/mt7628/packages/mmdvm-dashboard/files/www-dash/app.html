@@ -2572,6 +2572,15 @@ html[data-theme="dark"]{color-scheme:dark}
     <div class="um-body" style="white-space:normal">
       <p style="margin:0 0 12px">选择淘晶弛工程量产文件（.tft）写入串口屏。刷写期间设备与屏幕的通信中断，通话服务暂停，结束后自动恢复。</p>
       <div id="screen-info" style="color:var(--muted);line-height:1.7;white-space:pre-line">当前固件：读取中…</div>
+      <div style="display:flex;align-items:center;gap:10px;margin-top:10px">
+        <label for="screen-baud" style="flex:none">刷写波特率</label>
+        <select id="screen-baud" class="inp" style="flex:1;min-width:0">
+          <option value="115200" selected>115200（默认）</option>
+          <option value="230400">230400</option>
+          <option value="512000">512000</option>
+        </select>
+      </div>
+      <div style="color:var(--faint);font-size:12.5px;line-height:1.6;margin-top:6px">波特率越高刷写越快，需屏幕固件支持；刷写结束后链路自动恢复 115200。</div>
       <input type="file" id="screen-file" accept=".tft,.TFT" style="display:none">
       <div id="screen-bar" style="display:none;height:6px;background:var(--border);border-radius:4px;margin:10px 0;overflow:hidden"><i style="display:block;height:100%;width:0%;background:var(--accent);transition:width .3s"></i></div>
     </div>
@@ -7950,6 +7959,7 @@ function flashInfo(prefix, t, bad){
 }
 function screenInfoText(j){
   return '当前仪表盘版本：' + ((j && j.version) || '—') +
+    '\n刷写波特率：' + screenBaud() + '（结束后自动恢复 115200）' +
     (screenFile ? '\n已选择：' + screenFile.name + '（' + fwFmtSize(screenFile.size) + '）' : '\n尚未选择文件。');
 }
 function duplexInfoText(j){
@@ -8008,6 +8018,7 @@ async function duplexInit(){
 }
 async function openScreenModal(){
   const m = $('#screenModal'); if(!m) return;
+  const sel = $('#screen-baud'); if(sel) sel.value = '115200';
   m.classList.add('show');
   flashInfo('screen', '读取中…');
   const j = await screenInit();
@@ -8124,10 +8135,16 @@ function duplexStartPoll(){
   };
   tick();
 }
+function screenBaud(){
+  const el = $('#screen-baud');
+  const v = el ? parseInt(el.value, 10) : 115200;
+  return (v === 115200 || v === 230400 || v === 512000) ? v : 115200;
+}
 async function screenAction(){
   if(PREVIEW){ toast('预览模式：不会刷写固件'); return; }
   if(!screenFile){ toast('请先选择 .tft 文件'); return; }
-  if(!(await uiConfirm('将把 ' + screenFile.name + '（' + fwFmtSize(screenFile.size) + '）刷入串口屏。\n刷写期间通话服务暂停，过程请勿断电。是否继续？',
+  const baud = screenBaud();
+  if(!(await uiConfirm('将把 ' + screenFile.name + '（' + fwFmtSize(screenFile.size) + '）以 ' + baud + ' 波特率刷入串口屏。\n刷写期间通话服务暂停，过程请勿断电。是否继续？',
       { title: '串口屏固件刷写', okText: '开始刷写' }))) return;
   screenBtn(true, '上传中…');
   flashInfo('screen', '正在上传固件…');
@@ -8136,7 +8153,7 @@ async function screenAction(){
     const b64 = await fileToB64(screenFile);
     const j = await apiFetch('/api/screen?act=upload',
       { method:'POST', headers:{ 'Content-Type':'application/json' },
-        body: JSON.stringify({ name: screenFile.name, data: b64 }) }, 180000);
+        body: JSON.stringify({ name: screenFile.name, data: b64, baud: baud }) }, 180000);
     if(j && j.ok){ started = true; screenBusy = true; screenFails = 0; screenStartPoll(); }
     else flashInfo('screen', (j && j.error) || '上传失败', true);
   }catch(e){ flashInfo('screen', '上传失败：' + (e.message || e), true); }
@@ -8171,6 +8188,8 @@ function bindScreenModal(){
     screenBtn(screenBusy || !screenFile);
     screenInit();
   });
+  const sel = $('#screen-baud');
+  if(sel) sel.addEventListener('change', ()=>{ screenInit(); });
   $('#screen-action').addEventListener('click', screenAction);
 }
 function bindDuplexModal(){
