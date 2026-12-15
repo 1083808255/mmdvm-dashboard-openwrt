@@ -947,6 +947,58 @@ static int cmd_info(void)
 	return 0;
 }
 
+/* 读屏幕型号与 flash 容量：发 connect 后屏幕回
+   comok,<touch>,<reserved>,<model>,<fwver>,<mcu>,<sn>,<flashsize>
+   刷大固件前必须确认 flash 容量，11MB 的 .tft 只有 16MB 版本装得下。 */
+static int cmd_model(void)
+{
+	g_fd = serial_open(g_dev, HOST_BAUD_DEF);
+	if (g_fd < 0) return 1;
+
+	rx_t rx;
+	memset(&rx, 0, sizeof(rx));
+
+	set_screen_baud(SCREEN_BAUD_DEF);
+	flush_rx(&rx, 100);
+
+	/* connect 不会自动加 FF FF FF，手动补；前面先清一次，避免接在残留指令后面 */
+	write_all((const unsigned char *)"\xFF\xFF\xFF", 3);
+	tcdrain(g_fd);
+	send_cmd(&rx, "connect");
+
+	char text[256];
+	int n = 0;
+	long deadline = now_ms() + 3000;
+	while (now_ms() < deadline && n < (int)sizeof(text) - 1) {
+		int c = read_payload(&rx, 200);
+		if (c < 0) continue;
+		text[n++] = (char)c;
+		if (n >= 4 && memcmp(text + n - 4, "\xFF\xFF\xFF", 3) == 0) break;
+	}
+	text[n] = '\0';
+
+	close(g_fd);
+
+	/* 只保留可打印字符，comok 应答里夹着结束符，直接打印会把终端弄乱 */
+	char clean[256];
+	int k = 0;
+	for (int i = 0; i < n && k < (int)sizeof(clean) - 1; i++) {
+		unsigned char c = (unsigned char)text[i];
+		clean[k++] = (c >= 0x20 && c < 0x7F) ? (char)c : '.';
+	}
+	clean[k] = '\0';
+
+	printf("stage=model\n");
+	printf("raw=%s\n", clean);
+
+	if (strncmp(clean, "comok", 5) != 0) {
+		printf("reply=none\n");
+		return 2;
+	}
+	printf("reply=comok\n");
+	return 0;
+}
+
 /* 手动救屏：屏幕卡在下载态时逐档速率发 FF FF FF + rest 把它拉回正常界面 */
 static int cmd_recover(void)
 {
@@ -1089,6 +1141,7 @@ static void usage(void)
 		"usage: mmdvm-screen flash <file.tft> [baud]\n"
 		"       baud: 115200 | 230400 | 512000 (default 115200)\n"
 		"       mmdvm-screen info\n"
+		"       mmdvm-screen model\n"
 		"       mmdvm-screen recover\n"
 		"       mmdvm-screen hostbaud [baud]\n"
 		"       mmdvm-screen diag [baud]\n");
@@ -1121,6 +1174,8 @@ int main(int argc, char **argv)
 	}
 	if (strcmp(argv[1], "info") == 0)
 		return cmd_info();
+	if (strcmp(argv[1], "model") == 0)
+		return cmd_model();
 	if (strcmp(argv[1], "recover") == 0)
 		return cmd_recover();
 	if (strcmp(argv[1], "hostbaud") == 0) {
