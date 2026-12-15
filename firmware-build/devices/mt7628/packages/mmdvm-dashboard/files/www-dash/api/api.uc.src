@@ -4055,13 +4055,15 @@ function cmdScreen() {
 	let baud = 512000;
 	screenStateWrite(SCREEN_STATE, { phase: "writing", total: total, got: 0, baud: baud,
 		file: "fw.tft", started: time(), error: "", fwver: "", model: "" });
-	sh("rm -f " + sq(SCREEN_DIR + "/rc.txt") + " " + sq(SCREEN_DIR + "/log.txt"));
+	sh("rm -f " + sq(SCREEN_DIR + "/rc.txt") + " " + sq(SCREEN_DIR + "/log.txt") + " " + sq(SCREEN_DIR + "/model.txt"));
 	/* 刷完立刻回读屏幕固件信息：此刻服务还没起，ttyS1 独占，
 	   mmdvm-screen model 才能拿到 comok 应答。结果写 info.txt 供状态接口解析。
-	   屏幕刷完会自行重启，需要等它起来再问，所以先 sleep 再读，失败重试三次。 */
+	   屏幕刷完会自行重启，需要等它起来再问，所以先 sleep 再读，最多重试五次。
+	   刷完必须删掉 fw.tft：/tmp 是 tmpfs，11MB 会一直占着物理内存直到重启，
+	   本机 total 只有 122MB，留着这份文件会让后续操作再次陷入 OOM。 */
 	sh("( /usr/bin/mmdvm-screen flash " + sq(SCREEN_DIR + "/fw.tft") + " " + baud + " > " + sq(SCREEN_DIR + "/log.txt")
 		+ " 2>&1; echo $? > " + sq(SCREEN_DIR + "/rc.txt")
-		+ "; rm -f " + sq(SCREEN_INFO)
+		+ "; rm -f " + sq(SCREEN_DIR + "/fw.tft") + " " + sq(SCREEN_INFO)
 		+ "; for i in 1 2 3 4 5; do sleep 3; /usr/bin/mmdvm-screen model > " + sq(SCREEN_INFO) + " 2>&1"
 		+ "; grep -q 'reply=comok' " + sq(SCREEN_INFO) + " && break; done"
 		+ "; /etc/init.d/nextiondriver start >/dev/null 2>&1; /etc/init.d/mmdvmhost start >/dev/null 2>&1; /etc/init.d/dmrgateway start >/dev/null 2>&1"
