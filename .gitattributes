@@ -1,2 +1,9 @@
 # ucode 编译产物（api.uc）是二进制字节码，禁止任何换行转换
 *.uc binary
+
+# 设备端执行的脚本必须是 LF：本机全局 core.autocrlf=true，检出时会把它们转成 CRLF。
+# CRLF 让 init 脚本里的 START=95 带上 \r，procd 生成 /etc/rc.d/S95<CR>mmdvmhost
+# 这种链接名，内核打 initramfs 时报 Unrecognized dir format 直接编译失败（台账 101）
+*.init text eol=lf
+firmware-build/devices/*/packages/*/files/etc/init.d/* text eol=lf
+firmware-build/devices/*/build-firmware-*.sh text eol=lf
