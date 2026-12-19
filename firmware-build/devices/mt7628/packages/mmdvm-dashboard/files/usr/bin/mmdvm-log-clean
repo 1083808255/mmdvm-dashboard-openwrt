@@ -1,8 +1,8 @@
 #!/bin/sh
 # 清理 MMDVM 日志：仅保留最近 2 天的 *.log
-# 2026-12-19（台账 183）：日志目录改到 overlay 的 /root/log/mmdvm（持久，重启不丢；
-# 原 /var/log/mmdvm 实际经 /var -> tmp 落在 tmpfs），仍需定期清理，避免占满 overlay。
-LOG_DIR="${MMDVM_LOG_DIR:-/root/log/mmdvm}"
+# 2026-12-19（台账 184）：日志目录回到 /var/log/mmdvm。本机 /var -> tmp 是符号链接，
+# 该路径实为 tmpfs：重启即清空，不占 overlay flash；清理脚本保留作为兜底（长时间不重启时用）。
+LOG_DIR="${MMDVM_LOG_DIR:-/var/log/mmdvm}"
 [ -d "$LOG_DIR" ] || exit 0
 find "$LOG_DIR" -type f -name '*.log' -mtime +2 -exec rm -f {} \; 2>/dev/null
 exit 0

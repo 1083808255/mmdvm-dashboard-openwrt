@@ -1,8 +1,8 @@
 #!/bin/sh
 # 本次开机的版本常量抓取（Host 版本 / 网关版本 / 热点板型号与固件）
 #
-# MMDVMHost 把横幅写入 /root/log/mmdvm/MMDVM-YYYY-MM-DD.log（不是 syslog），
-# DMRGateway 写入 /root/log/mmdvm/DMRGateway-YYYY-MM-DD.log。
+# MMDVMHost 把横幅写入 /var/log/mmdvm/MMDVM-YYYY-MM-DD.log（不是 syslog），
+# DMRGateway 写入 /var/log/mmdvm/DMRGateway-YYYY-MM-DD.log。
 # NextionDriver 的屏幕型号探测走 syslog（logread 能看到）。
 # 因此分三路抓取：
 #   ver / type / fw  <- MMDVM 日志文件
@@ -14,7 +14,7 @@
 # 所以下面的匹配都允许冒号两侧有空白。
 
 OUT=/tmp/dashboard_boardinfo.json
-LOGDIR=/root/log/mmdvm
+LOGDIR=/var/log/mmdvm
 TODAY=$(date +%Y-%m-%d)
 MMDVM_LOG="$LOGDIR/MMDVM-$TODAY.log"
 DMR_LOG="$LOGDIR/DMRGateway-$TODAY.log"

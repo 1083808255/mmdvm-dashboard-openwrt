@@ -85,8 +85,8 @@ start_service() {
 			;;
 	esac
 
-	# 日志目录（overlay 持久，重启不丢；原 /var/log/mmdvm 实际落在 tmpfs）
-	mkdir -p /root/log/mmdvm
+	# 日志目录（/var -> tmp 符号链接，实为 tmpfs：重启即清空，不占 overlay flash）
+	mkdir -p /var/log/mmdvm
 
 	procd_open_instance
 	procd_set_param command /usr/bin/MMDVMHost "$config"

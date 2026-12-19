@@ -2798,7 +2798,7 @@ URL=https://github.com/g4klx/MMDVMHost
 [Log]
 DisplayLevel=1
 FileLevel=1
-FilePath=/root/log/mmdvm
+FilePath=/var/log/mmdvm
 FileRoot=MMDVM
 FileRotate=1
 
@@ -2861,7 +2861,7 @@ Debug=0
 [Log]
 DisplayLevel=1
 FileLevel=1
-FilePath=/root/log/mmdvm
+FilePath=/var/log/mmdvm
 FileRoot=DMRGateway
 FileRotate=1
 
@@ -6710,7 +6710,7 @@ function stopCalMon(){
   if(sw) sw.checked = false;
   setCalBadge('已停止', 'off');
 }
-const UI_VER = '20261219a005';
+const UI_VER = '20261219a006';
 /* forceMs：指定固定刷新周期（自动校准用 3000ms），省略则跟随下拉框 */
 function startCalMon(forceMs){
   stopCalTimer();

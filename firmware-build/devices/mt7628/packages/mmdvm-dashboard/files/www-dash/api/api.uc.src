@@ -520,7 +520,7 @@ function svcInfo(s) {
 const LOGPATH_CACHE = "/tmp/dashboard_logpath.json";
 /* 取最新的 n 份日志（新→旧）：文件名按日期递增，直接用 glob 排序，避免 fork ls */
 function newestLogs(prefix, n) {
-	let list = FS.glob("/root/log/mmdvm/" + prefix + "-*.log") ?? [];
+	let list = FS.glob("/var/log/mmdvm/" + prefix + "-*.log") ?? [];
 	sort(list);
 	let res = [];
 	for (let i = length(list) - 1; i >= 0 && length(res) < n; i--) push(res, list[i]);
@@ -2016,7 +2016,7 @@ function stopReasonOf(mlog) {
 			detail = "系统缺少 mmdvm 用户，或无法切换到该身份";
 		} else if (has("unable to open the log file")) {
 			reason = "日志文件无法打开";
-			detail = "检查 /root/log/mmdvm 的权限与剩余空间";
+			detail = "检查 /var/log/mmdvm 的权限与剩余空间";
 		} else if (has("It's possible to regain root")) {
 			reason = "权限降级失败";
 			detail = "以 root 启动后未能切回 mmdvm 用户";

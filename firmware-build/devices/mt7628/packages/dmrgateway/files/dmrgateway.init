@@ -46,7 +46,7 @@ start_service() {
 		return 0
 	}
 
-	mkdir -p /root/log/mmdvm
+	mkdir -p /var/log/mmdvm
 
 	procd_open_instance
 	procd_set_param command /usr/bin/DMRGateway "$config"
