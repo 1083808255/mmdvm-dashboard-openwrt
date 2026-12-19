@@ -1,0 +1,23 @@
+#!/bin/sh
+# /etc/mmdvm/MMDVM.ini 与 DMRGateway.ini 都是 conffiles，整机 OTA 时设备上的旧文件
+# 会覆盖镜像里的新版本。历史上 [Log] 段的 FilePath 曾在 /root/log/mmdvm（overlay flash）
+# 与 /var/log/mmdvm（tmpfs，重启清空）之间变动过，旧值残留会导致：
+#   1) 目录不存在 -> 服务「unable to open the log file」退出，procd 反复重启；
+#   2) 目录存在但落在 overlay -> 日志持续写 flash。
+# 这里在升级后首次开机把 FilePath 统一改到 /var/log/mmdvm，幂等，已是目标值则跳过。
+LOG_DIR=/var/log/mmdvm
+mkdir -p "$LOG_DIR"
+
+for ini in /etc/mmdvm/MMDVM.ini /etc/mmdvm/DMRGateway.ini; do
+	[ -f "$ini" ] || continue
+	cur="$(awk -F= '
+		/^\[Log\]/ { f=1; next }
+		/^\[/ { f=0 }
+		f && $1 == "FilePath" { gsub(/[ \t\r]/, "", $2); print $2; exit }
+	' "$ini" 2>/dev/null)"
+	[ -n "$cur" ] || continue
+	[ "$cur" = "$LOG_DIR" ] && continue
+	sed -i "s#^FilePath=.*#FilePath=$LOG_DIR#" "$ini"
+	logger -t mmdvm-logdir "migrated $ini FilePath: $cur -> $LOG_DIR"
+done
+exit 0

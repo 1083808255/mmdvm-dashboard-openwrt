@@ -59,6 +59,7 @@ define Package/mmdvm-dashboard/install
 	$(INSTALL_BIN) $(PKG_BUILD_DIR)/etc/init.d/mmdvm-wifi-guard $(1)/etc/init.d/mmdvm-wifi-guard
 	$(INSTALL_BIN) $(PKG_BUILD_DIR)/etc/init.d/mmdvm-memguard $(1)/etc/init.d/mmdvm-memguard
 	$(INSTALL_DIR) $(1)/etc/uci-defaults
+	$(INSTALL_BIN) $(PKG_BUILD_DIR)/etc/uci-defaults/83-mmdvm-logdir $(1)/etc/uci-defaults/83-mmdvm-logdir
 	$(INSTALL_BIN) $(PKG_BUILD_DIR)/etc/uci-defaults/84-mmdvm-rootpass $(1)/etc/uci-defaults/84-mmdvm-rootpass
 	$(INSTALL_BIN) $(PKG_BUILD_DIR)/etc/uci-defaults/85-mmdvm-wifi-base $(1)/etc/uci-defaults/85-mmdvm-wifi-base
 	$(INSTALL_BIN) $(PKG_BUILD_DIR)/etc/uci-defaults/86-mmdvm-memguard $(1)/etc/uci-defaults/86-mmdvm-memguard

@@ -212,6 +212,19 @@ void sendCommand(char *cmd){
 }
 
 
+/* 把屏幕型号/固件写到共享文件（tmpfs，重启自然失效），
+   仪表盘每次进电台信息页面直接读，不用自己探测屏幕。 */
+static void writeDisplayInfoFile(int flash) {
+    FILE *df = fopen("/tmp/nextion-display-info.json", "w");
+    if (df == NULL) return;
+    char m[40]={0};
+    strncpy(m, DisplayInfo[3], sizeof(m)-1);
+    char *us = strchr(m, '_'); if (us) *us=0;
+    fprintf(df, "{\"screen\":\"%s\",\"screenfw\":\"%s\",\"flashKb\":%d,\"t\":%ld}\n",
+            m, DisplayInfo[4], flash/1024, (long)time(NULL));
+    fclose(df);
+}
+
 int checkDisplay(char *model) {
     char buffer[200];
     char* p;
@@ -1152,20 +1165,11 @@ int main(int argc, char *argv[])
     char model[40];
 
     flash=checkDisplay(model);
-    if (flash==0) writelog(LOG_ERR,"No Nextion display found.");
-    else {
-        /* 把屏幕型号/固件写到共享文件（tmpfs，重启自然失效），
-           仪表盘每次进电台信息页面直接读，不用自己探测屏幕。 */
-        FILE *df = fopen("/tmp/nextion-display-info.json", "w");
-        if (df) {
-            char m[40]={0};
-            strncpy(m, DisplayInfo[3], sizeof(m)-1);
-            char *us = strchr(m, '_'); if (us) *us=0;
-            fprintf(df, "{\"screen\":\"%s\",\"screenfw\":\"%s\",\"flashKb\":%d,\"t\":%ld}\n",
-                    m, DisplayInfo[4], flash/1024, (long)time(NULL));
-            fclose(df);
-        }
-    }
+    int display_found = (flash > 0);
+    int disp_retries = 0;
+    time_t disp_last_try = time(NULL);
+    if (!display_found) writelog(LOG_ERR,"No Nextion display found.");
+    else writeDisplayInfoFile(flash);
 
     sendCommand("bkcmd=0");
     sendCommand("sleep=0");
@@ -1279,6 +1283,23 @@ int main(int argc, char *argv[])
         }
         if ((start==0)||(wait++>1000)) { wait=0; memset(buffer,0,SERBUFSIZE*2); TXbuffer[0]=0; talkToNextion(); }
 //        usleep(1000);
+
+        /* 启动时的 checkDisplay() 可能早于 MMDVMHost 就绪（NextionDriver 先起，
+           透传 UDP 链路还不通），comok 收不到就永久停在 "No Nextion display found."，
+           仪表盘读不到屏幕型号。这里在前 60 秒内每 5 秒重试一次，成功后补写共享文件。 */
+        if (!display_found && disp_retries < 12) {
+            time_t now_s = time(NULL);
+            if (now_s - disp_last_try >= 5) {
+                disp_retries++;
+                disp_last_try = now_s;
+                flash = checkDisplay(model);
+                if (flash > 0) {
+                    display_found = 1;
+                    writeDisplayInfoFile(flash);
+                    writelog(LOG_NOTICE,"Nextion display found on retry %d", disp_retries);
+                }
+            }
+        }
 
         sigprocmask(SIG_UNBLOCK, &blockset, NULL);
         if (signal_action == SIGUSR1) { readUsersGroups(); signal_action = 0; }

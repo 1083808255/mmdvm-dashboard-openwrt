@@ -85,8 +85,19 @@ start_service() {
 			;;
 	esac
 
-	# 日志目录（/var -> tmp 符号链接，实为 tmpfs：重启即清空，不占 overlay flash）
-	mkdir -p /var/log/mmdvm
+	# 日志目录：按 ini 里 [Log] 段的 FilePath 建目录。
+	# /etc/mmdvm/MMDVM.ini 是 conffile，OTA 升级会用设备上的旧内容覆盖镜像新版，
+	# 若旧值与镜像不一致（如 V1.06 的 /root/log/mmdvm）而目录又不存在，
+	# MMDVMHost 会「unable to open the log file」退出并被 procd 反复重启。
+	# /var -> tmp 是符号链接，实为 tmpfs：重启即清空，不占 overlay flash。
+	local logdir
+	logdir="$(awk -F= '
+		/^\[Log\]/ { f=1; next }
+		/^\[/ { f=0 }
+		f && $1 == "FilePath" { gsub(/[ \t\r]/, "", $2); print $2; exit }
+	' "$config" 2>/dev/null)"
+	[ -n "$logdir" ] || logdir=/var/log/mmdvm
+	mkdir -p "$logdir" 2>/dev/null
 
 	procd_open_instance
 	procd_set_param command /usr/bin/MMDVMHost "$config"

@@ -4411,7 +4411,12 @@ function cmdScreen() {
 		+ "; rm -f " + sq(SCREEN_DIR + "/fw.tft") + " " + sq(SCREEN_INFO)
 		+ "; for i in 1 2 3 4 5; do sleep 3; /usr/bin/mmdvm-screen model " + sbaud + " > " + sq(SCREEN_INFO) + " 2>&1"
 		+ "; grep -q 'reply=comok' " + sq(SCREEN_INFO) + " && break; done"
-		+ "; echo " + sbaud + " > " + sq(SCREEN_BAUD_FILE)
+		/* 落盘必须用屏幕实测应答的档位（probe_baud=），不能用界面下拉框选的 sbaud：
+		   下拉框默认 115200，而屏幕固件实际跑 9600 时，这行会把 mmdvm-screen flash
+		   刚写好的真实档位覆盖回 115200，下次重启 UART2 与屏幕失配，NextionDriver
+		   探测不到屏幕，仪表盘拿不到屏幕型号。探测不到就不写，保留刷写器的结果。 */
+		+ "; pb=$(sed -n 's/^probe_baud=//p' " + sq(SCREEN_INFO) + " | head -n1)"
+		+ "; [ -n \"$pb\" ] && echo $pb > " + sq(SCREEN_BAUD_FILE)
 		+ "; rm -rf " + sq(lockDir("screenwrite")) + " ) </dev/null >/dev/null 2>&1 &");
 	return out({ ok: true, phase: "writing", total: total, baud: baud });
 }

@@ -34,14 +34,39 @@ start() {
 	# MMDVMHost 起来前串口是空的；万一有残留进程占着，等它退出再设
 	i=0
 	while [ $i -lt 20 ]; do
-		/usr/bin/mmdvm-screen screenbaud "$baud" >/dev/null 2>&1 && {
-			logger -t screen-baud "UART2 set to $baud"
-			return 0
-		}
+		/usr/bin/mmdvm-screen screenbaud "$baud" >/dev/null 2>&1 && break
 		i=$((i + 1))
 		sleep 1
 	done
+	if [ $i -ge 20 ]; then
+		logger -t screen-baud "failed to set UART2 to $baud after $i tries"
+		return 0
+	fi
+	logger -t screen-baud "UART2 set to $baud"
 
-	logger -t screen-baud "failed to set UART2 to $baud after $i tries"
+	# 自愈：screen-baud 里记的档位可能已过时（历史 bug：刷屏后界面下拉框的值
+	# 覆盖了实测档位），UART2 切到错误档位后屏幕无应答，NextionDriver 探不到屏幕，
+	# 仪表盘就「获取不到屏幕型号」。用 mmdvm-screen model 先试当前档位，不行再
+	# 全档位兜底确认一次；拿到实际档位就写回文件并保持 UART2 在该档。
+	# 档位不对时实测约 12 秒才扫到（先试错档位失败再扫 9600）；屏幕掉线更慢，
+	# 用 30 秒看门狗兜底，扫不到就恢复原档位继续开机。
+	/usr/bin/mmdvm-screen model "$baud" > /tmp/screen-baud-probe.out 2>&1 &
+	mp=$!
+	( sleep 30; kill $mp 2>/dev/null ) &
+	wp=$!
+	wait $mp 2>/dev/null
+	kill $wp 2>/dev/null
+	pb=$(sed -n 's/^probe_baud=//p' /tmp/screen-baud-probe.out 2>/dev/null | head -n1)
+	rm -f /tmp/screen-baud-probe.out
+	if [ -n "$pb" ]; then
+		if [ "$pb" != "$baud" ]; then
+			logger -t screen-baud "baud mismatch: file=$baud actual=$pb, self-healed"
+			echo "$pb" > /etc/mmdvm/screen-baud
+		fi
+	else
+		# 探测没确认到屏幕：model 扫描可能把 UART2 留在别的档位，恢复文件档位
+		/usr/bin/mmdvm-screen screenbaud "$baud" >/dev/null 2>&1
+		logger -t screen-baud "screen not responding at $baud (kept)"
+	fi
 	return 0
 }
