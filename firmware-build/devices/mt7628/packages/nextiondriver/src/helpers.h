@@ -65,6 +65,7 @@ int openTalkingSocket(void);
 int openListeningSocket(void);
 int sendTransparentData(int display, char* msg);
 int sendScreenRaw(const unsigned char* data, int len);
+int sendScreenRawCh(const unsigned char* data, int len, unsigned char ch);
 
 int search_group(int nr, group_t a[], int m, int n);
 int search_user_index_for_ID(int id, user_t a[], int m, int n);

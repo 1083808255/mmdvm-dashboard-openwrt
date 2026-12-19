@@ -36,6 +36,9 @@ define Build/Configure
 endef
 
 define Build/Compile
+	# 先删旧二进制：$(CP) 带 -p 会保留源文件时间戳，源内容变了但时间戳没变时
+	# make 会认为 -o 目标已是最新而跳过编译，产物里留下的还是上一版二进制
+	rm -f $(PKG_BUILD_DIR)/NextionDriver
 	$(TARGET_CC) $(TARGET_CFLAGS) -O2 -Wall -D_GNU_SOURCE \
 		-o $(PKG_BUILD_DIR)/NextionDriver \
 		$(PKG_BUILD_DIR)/NextionDriver.c \
@@ -47,6 +50,10 @@ define Build/Compile
 endef
 
 define Package/nextiondriver/install
+	# ipkg 暂存目录里的旧二进制必须先删：OpenWrt 复制 .pkgdir 到 ipkg-* 时按文件
+	# 时间戳增量覆盖，$(INSTALL_BIN) 装进去的新文件若与旧文件时间戳不对齐，
+	# 打出的 ipk 里留下的还是上一版（实测 20261216 构建的 ipk 里仍是 11-23 的旧文件）。
+	rm -f $(1)/usr/bin/NextionDriver
 	$(INSTALL_DIR) $(1)/usr/bin
 	$(INSTALL_BIN) $(PKG_BUILD_DIR)/NextionDriver $(1)/usr/bin/NextionDriver
 	$(INSTALL_DIR) $(1)/etc/init.d
@@ -54,6 +61,8 @@ define Package/nextiondriver/install
 	$(INSTALL_DIR) $(1)/etc/NextionDriver
 	$(INSTALL_CONF) ./files/etc/NextionDriver.ini $(1)/etc/NextionDriver.ini
 	$(INSTALL_DATA) ./files/etc/NextionDriver/groups.txt $(1)/etc/NextionDriver/groups.txt
+	$(INSTALL_DIR) $(1)/etc/uci-defaults
+	$(INSTALL_BIN) ./files/etc/uci-defaults/99-mmdvm-nextion-ids $(1)/etc/uci-defaults/99-mmdvm-nextion-ids
 endef
 
 $(eval $(call BuildPackage,nextiondriver))

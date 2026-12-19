@@ -1,0 +1,45 @@
+--- a/drivers/tty/serial/8250/8250_mtk.c
++++ b/drivers/tty/serial/8250/8250_mtk.c
+@@ -6,6 +6,7 @@
+  * Author: Matthias Brugger <matthias.bgg@gmail.com>
+  */
+ #include <linux/clk.h>
++#include <linux/delay.h>
+ #include <linux/io.h>
+ #include <linux/module.h>
+ #include <linux/of_irq.h>
+@@ -421,9 +422,16 @@
+ 	if (data->clk_count == 0U) {
+ 		dev_dbg(dev, "%s clock count is 0\n", __func__);
+ 	} else {
+-		/* wait until UART in idle status */
+-		while
+-			(serial_in(up, MTK_UART_DEBUG0));
++		/* wait until UART in idle status, with timeout.
++		 * On Ralink MT7628 MTK_UART_DEBUG0 (byte offset 0x60)
++		 * reads 0x03 non-zero even when idle, causing the
++		 * original unbounded while() to hang forever. */
++		unsigned int timeout = 1000;
++		while (serial_in(up, MTK_UART_DEBUG0) && --timeout)
++			udelay(1);
++		if (!timeout)
++			dev_warn(dev, "UART idle wait timeout (DEBUG0=0x%02x)\n",
++				 serial_in(up, MTK_UART_DEBUG0));
+ 		clk_disable_unprepare(data->bus_clk);
+ 		data->clk_count--;
+ 	}
+@@ -556,8 +564,12 @@
+ 	uart.port.mapbase = regs->start;
+ 	uart.port.irq = irq;
+ 	uart.port.pm = mtk8250_do_pm;
+-	uart.port.type = PORT_16550;
+-	uart.port.flags = UPF_BOOT_AUTOCONF | UPF_FIXED_PORT;
++	/* Pin the type: without UPF_FIXED_TYPE the core runs autoconfig and
++	 * misdetects MT7628 as ST16650V2 (CAP_EFR/CAP_SLEEP), whose EFR/SLEEP
++	 * register writes alias to MTK FCR/IER and wedge the transmitter.
++	 */
++	uart.port.type = PORT_16550A;
++	uart.port.flags = UPF_BOOT_AUTOCONF | UPF_FIXED_PORT | UPF_FIXED_TYPE | UPF_SKIP_TEST;
+ 	uart.port.dev = &pdev->dev;
+ 	uart.port.iotype = UPIO_MEM32;
+ 	uart.port.regshift = 2;

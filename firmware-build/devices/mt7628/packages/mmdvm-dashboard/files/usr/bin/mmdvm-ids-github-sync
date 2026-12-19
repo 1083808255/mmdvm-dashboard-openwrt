@@ -4,32 +4,43 @@
 # tag ids-latest。设备只需读清单 ids.json，按 sha256 判断哪些文件变化，
 # 下载后校验并原子替换，不再下载 17MB 原始库、也不再本地 awk 转换。
 #   ids-cn.csv             中文库 7 列（46/86/454/455/100，含地址）
-#   dashboard_ids.cache    全球 ID<TAB>呼号（省 flash 与内存）
+#   ids-world.csv          全球库 7 列（逗号分隔，按 RADIO_ID 升序，含姓名/城市/国家）
 #   dashboard_ids_by_call  全球 呼号<TAB>ID，按呼号字节序排序（仪表盘反查用）
-# 不再生成 DMRIds.lite；MMDVMHost 的 DMR Id Lookup 直接指向 dashboard_ids.cache。
+# MMDVMHost / NextionDriver / 仪表盘三方都指向 ids-world.csv，只读 mmap 共享一份。
 set -e
 BASE="https://github.com/1083808255/dashboard-ota/releases/download/ids-latest"
 MIRROR="https://ghproxy.net/"
 CN_OUT=/etc/mmdvm/ids-cn.csv
 CN_TS=/etc/mmdvm/ids-cn.ts
-GL_OUT=/etc/mmdvm/dashboard_ids.cache
-GL_TS=/etc/mmdvm/dashboard_ids.ts
+GL_OUT=/etc/mmdvm/ids-world.csv
+GL_TS=/etc/mmdvm/ids-world.ts
 BC_OUT=/etc/mmdvm/dashboard_ids_by_call
 BC_TS=/etc/mmdvm/dashboard_ids_by_call.ts
 JSON=/tmp/mmdvm_ids_manifest.$$
 LOCK=/tmp/mmdvm-ids-github.lock
+TMPD=/tmp/mmdvm-ids-sync.$$
 SRC="$BASE"
 
 # 原子锁：cron 与页面手动更新可能同时触发，只允许一个实例。
-# 进程被杀不会执行 trap，残留锁超过 10 分钟视为失效，清掉重试。
+# 锁目录里记录持有者 pid：进程被杀（不执行 trap）后，下一次运行用 kill -0
+# 判定持有者已消失，立即接管锁，不再依赖固定的 600 秒过期时间
+# （全球库 17MB 慢速下载可能持续几十分钟，固定过期会让两个实例并发下载）。
 if ! mkdir "$LOCK.d" 2>/dev/null; then
+	oldpid=$(cat "$LOCK.d/pid" 2>/dev/null || echo "")
+	if [ -n "$oldpid" ] && kill -0 "$oldpid" 2>/dev/null; then
+		exit 0
+	fi
 	now=$(date +%s 2>/dev/null || echo 0)
 	held=$(stat -c %Y "$LOCK.d" 2>/dev/null || echo 0)
-	[ "$held" -gt 0 ] && [ $((now - held)) -lt 600 ] && exit 0
+	# 兼容没有 pid 文件的旧锁（滚动升级瞬间）：仅当刚创建不久才视为有人持有
+	if [ -z "$oldpid" ] && [ "$held" -gt 0 ] && [ $((now - held)) -lt 600 ]; then
+		exit 0
+	fi
 	rm -rf "$LOCK.d"
 	mkdir "$LOCK.d" 2>/dev/null || exit 0
 fi
-trap 'rm -f "$JSON"; rmdir "$LOCK.d" 2>/dev/null' EXIT HUP INT TERM
+echo $$ > "$LOCK.d/pid" 2>/dev/null || :
+trap 'rm -f "$JSON"; rm -rf "$TMPD" "$LOCK.d" 2>/dev/null' EXIT HUP INT TERM
 
 fail() {
 	logger -t mmdvm-ids-github-sync "$*" 2>/dev/null || :
@@ -37,7 +48,13 @@ fail() {
 	exit 1
 }
 
-fetch() { /usr/bin/curl -fsSL --connect-timeout 15 --max-time 600 -o "$2" "$1" 2>/dev/null; }
+# 清单很小，300 秒足够；超大库走 fetch_file（带断点续传与超长超时）
+fetch() { /usr/bin/curl -fsSL --connect-timeout 30 --max-time 300 -o "$2" "$1" 2>/dev/null; }
+# 实测直连 GitHub 仅约 3~8 KB/s，17MB 的 ids-world.csv 需要几十分钟，
+# 原来的 --max-time 600 必在下载中途超时（日志 download failed: ids-world.csv）。
+# 放宽到 3 小时；仅当连续 10 分钟低于 256 B/s 才判定死链中止，避免空等。
+# -C - 从上次中断留下的 /tmp 分片继续下载。
+fetch_file() { /usr/bin/curl -fSL -C - --connect-timeout 30 --max-time 10800 --speed-limit 256 --speed-time 600 -o "$2" "$1" 2>/dev/null; }
 
 # 清单里每个资产各占一行，直接在行内定位 "字段": 后的值（不依赖 jq）
 val() {
@@ -54,11 +71,21 @@ val() {
 	}' "$JSON"
 }
 
-# 三个文件合计约 10.4MB，替换时新旧文件并存，峰值再多一个最大文件（4.7MB）
-avail=$(df -k / 2>/dev/null | awk 'NR==2 {print $4}')
-if [ -n "$avail" ] && [ "$avail" -lt 16000 ]; then
-	fail "not enough space (${avail}KB)"
+# 下载先落到 /tmp（tmpfs 内存盘，不占 flash、不产生擦写），校验通过再写进 overlay。
+# overlay 只剩约 6.8MB，若直接在 /etc/mmdvm 下写 .new 再 mv，用逻辑大小估算必然误判：
+# 三个库是纯文本，jffs2 压缩后实测 world 16.9MB 只占 5.98MB、cn 1.05MB 占 0.44MB、
+# by_call 4.67MB 占 1.46MB。因此不能按逻辑大小卡阈值（会把可用 6.8MB 的设备永久拒掉），
+# 只在极端情况下拦一道下限，真实空间由 cp 失败兜底——cp 失败时旧库原封不动。
+avail_tmp=$(df -k /tmp 2>/dev/null | awk 'NR==2 {print $4}')
+avail_ovl=$(df -k /overlay 2>/dev/null | awk 'NR==2 {print $4}')
+if [ -n "$avail_tmp" ] && [ "$avail_tmp" -lt 20000 ]; then
+	fail "not enough /tmp space (${avail_tmp}KB)"
 fi
+if [ -n "$avail_ovl" ] && [ "$avail_ovl" -lt 3000 ]; then
+	fail "not enough overlay space (${avail_ovl}KB)"
+fi
+TMPD=/tmp/mmdvm-ids-sync.$$
+mkdir -p "$TMPD" || fail "cannot create $TMPD"
 
 # 先直连 GitHub，失败再走 ghproxy 镜像；后续下载沿用成功的源
 if ! fetch "$BASE/ids.json" "$JSON" || [ ! -s "$JSON" ]; then
@@ -75,10 +102,20 @@ sync_file() {  # 资产键 目标文件 时间戳文件
 	if [ -s "$out" ] && [ "$(sha256sum "$out" | cut -d' ' -f1)" = "$sha" ]; then
 		return 0
 	fi
-	# 临时文件放同一目录，mv 才是同分区原子替换，浏览器不会读到半截库
-	tmp="$out.new.$$"
-	fetch "$SRC/$file" "$tmp" || { rm -f "$tmp"; fail "download failed: $file"; }
+	# 先下到 tmpfs，校验通过再写 overlay：下载失败/校验失败都不碰 overlay 上的现有库。
+	# 分片放固定路径 /tmp/mmdvm-ids-<key>.part：下载中途超时/断线时保留，
+	# 下次运行 curl -C - 断点续传，不必每次从头再下 17MB。
+	tmp="/tmp/mmdvm-ids-$key.part"
+	if [ ! -s "$tmp" ] || [ "$(sha256sum "$tmp" 2>/dev/null | cut -d' ' -f1)" != "$sha" ]; then
+		fetch_file "$SRC/$file" "$tmp" || fail "download failed: $file"
+	fi
 	got=$(sha256sum "$tmp" 2>/dev/null | cut -d' ' -f1)
+	if [ "$got" != "$sha" ]; then
+		# 续传结果与清单不一致（远端已更新或分片损坏）：丢弃分片，从头再下一次
+		rm -f "$tmp"
+		fetch_file "$SRC/$file" "$tmp" || fail "download failed: $file"
+		got=$(sha256sum "$tmp" 2>/dev/null | cut -d' ' -f1)
+	fi
 	if [ "$got" != "$sha" ]; then
 		rm -f "$tmp"
 		fail "sha mismatch: $file"
@@ -88,13 +125,17 @@ sync_file() {  # 资产键 目标文件 时间戳文件
 		rm -f "$tmp"
 		fail "short file: $file ($n < $lines)"
 	fi
-	mv -f "$tmp" "$out" || { rm -f "$tmp"; fail "replace failed: $out"; }
+	# 目标目录下的临时名再 mv，保证同分区原子替换；浏览器与三个进程都不会读到半截库
+	dst="$out.new.$$"
+	cp "$tmp" "$dst" || { rm -f "$tmp" "$dst"; fail "copy to overlay failed: $out"; }
+	rm -f "$tmp"
+	mv -f "$dst" "$out" || { rm -f "$dst"; fail "replace failed: $out"; }
 	date +%s > "$ts" 2>/dev/null || :
 	echo "updated: $out ($n lines)"
 }
 
 sync_file cn "$CN_OUT" "$CN_TS"
-sync_file cache "$GL_OUT" "$GL_TS"
+sync_file world "$GL_OUT" "$GL_TS"
 # 呼号→ID 索引：云端尚未出该文件时（清单无 bycall 键）跳过，不影响另外两个库
 if [ -n "$(val bycall sha256)" ]; then
 	sync_file bycall "$BC_OUT" "$BC_TS"

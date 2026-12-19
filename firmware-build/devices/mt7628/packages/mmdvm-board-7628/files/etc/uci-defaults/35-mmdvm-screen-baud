@@ -1,0 +1,4 @@
+#!/bin/sh
+# 开机自动把 STM32 的 UART2（屏幕口）对齐到屏幕固件自身配置的波特率
+[ -x /etc/init.d/screen-baud ] && /etc/init.d/screen-baud enable
+exit 0

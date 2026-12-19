@@ -1,0 +1,53 @@
+#!/bin/sh /etc/rc.common
+# 内存保护守护：MemAvailable 过低时按序停用可选服务，保住 MMDVMHost 与系统
+# 最后启动（START=99）：此时各服务已就绪，首次采样才有意义
+START=99
+STOP=5
+
+start() {
+	[ -x /usr/bin/mmdvm-memguard ] || return 0
+	/usr/bin/mmdvm-memguard >/dev/null 2>&1 &
+}
+
+boot() {
+	start
+}
+
+stop() {
+	pidfile=/tmp/mmdvm-memguard.pid
+	[ -f "$pidfile" ] && kill "$(cat "$pidfile" 2>/dev/null)" 2>/dev/null
+	# pidfile 只记录最后一个实例：面板里反复 start、或 pidfile 被删过，
+	# 都会留下孤儿守护进程继续按旧阈值写 status.json，页面水位就会来回跳。
+	# 这里扫 /proc/*/cmdline 兜底清理。
+	# 不能用 ps w | awk 匹配：awk 脚本正文里就写着这个路径，会把 awk 自己也算进去。
+	for d in /proc/[0-9]*; do
+		[ "$d" = "/proc/$$" ] && continue
+		[ -r "$d/cmdline" ] || continue
+		case "$(tr '\0' ' ' < "$d/cmdline" 2>/dev/null)" in
+			*"/usr/bin/mmdvm-memguard"*) kill "${d#/proc/}" 2>/dev/null ;;
+		esac
+	done
+	# 守护进程大部分时间阻塞在 sleep 10 上，TERM 要等 sleep 返回才处理。
+	# 面板里「停止后马上启动」若在 1 秒内发生，单实例检查会看到还没退出的旧进程
+	# 而拒绝启动，表现为停止/启动都「没反应」。这里最多等 2 秒，然后强杀。
+	n=0
+	while [ $n -lt 20 ]; do
+		alive=0
+		for d in /proc/[0-9]*; do
+			[ -r "$d/cmdline" ] || continue
+			case "$(tr '\0' ' ' < "$d/cmdline" 2>/dev/null)" in
+				*"/usr/bin/mmdvm-memguard"*) alive=1 ;;
+			esac
+		done
+		[ "$alive" = "0" ] && break
+		sleep 0.1
+		n=$((n + 1))
+	done
+	for d in /proc/[0-9]*; do
+		[ -r "$d/cmdline" ] || continue
+		case "$(tr '\0' ' ' < "$d/cmdline" 2>/dev/null)" in
+			*"/usr/bin/mmdvm-memguard"*) kill -9 "${d#/proc/}" 2>/dev/null ;;
+		esac
+	done
+	rm -f "$pidfile"
+}

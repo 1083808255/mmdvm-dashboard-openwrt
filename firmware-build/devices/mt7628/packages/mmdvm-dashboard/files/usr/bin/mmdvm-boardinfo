@@ -1,22 +1,33 @@
 #!/bin/sh
 # 本次开机的版本常量抓取（Host 版本 / 网关版本 / 热点板型号与固件）
 #
-# MMDVMHost 的 “MMDVMHost-YYYYMMDD is running” 与 “MMDVM protocol version: 1,
-# description: <板型>-v<固件> ...” 只在进程启动瞬间打印一次，而且只进 logd
-# 环形缓冲、不写日志文件；D 级日志几分钟就能把启动横幅冲出去。所以由 mmdvmhost
-# 的 init 在启动后立刻调用本脚本，抓到横幅就固化为本次开机的常量。
+# MMDVMHost 把横幅写入 /root/log/mmdvm/MMDVM-YYYY-MM-DD.log（不是 syslog），
+# DMRGateway 写入 /root/log/mmdvm/DMRGateway-YYYY-MM-DD.log。
+# NextionDriver 的屏幕型号探测走 syslog（logread 能看到）。
+# 因此分三路抓取：
+#   ver / type / fw  <- MMDVM 日志文件
+#   gw               <- DMRGateway 日志文件
+#   screen / screenfw <- logread（NextionDriver）
 #
 # 输出 /tmp/dashboard_boardinfo.json（tmpfs，重启自然失效）。
 # 注意：该文件可能由 api.uc 先写入（ucode 的 %J 输出带空格，形如 "type": ""），
 # 所以下面的匹配都允许冒号两侧有空白。
 
 OUT=/tmp/dashboard_boardinfo.json
+LOGDIR=/root/log/mmdvm
+TODAY=$(date +%Y-%m-%d)
+MMDVM_LOG="$LOGDIR/MMDVM-$TODAY.log"
+DMR_LOG="$LOGDIR/DMRGateway-$TODAY.log"
 
 # 板型与屏幕型号都必须靠横幅/探测日志才能拿到：六项齐了才算本次开机常量就绪。
 # 只判断文件存在是不够的——仪表盘可能先被访问，api.uc 会先写一份只有版本号的兜底值；
 # 也不能只看 type：上一版脚本写入的文件有 type 但没有 screen，看到 type 就退出
 # 会让 screen 永远补不上（台账 098 首版即栽在这里）。
-if [ -s "$OUT" ] \
+# 只要 NextionDriver JSON（/tmp/nextion-display-info.json）存在，就强制重新跑一次——
+# 它是 screen/screenfw 的权威来源，每次 NextionDriver 启动/重启都会重写，
+# 所以不依赖 OUT 是否有 screen 字段或时间戳对比。
+if [ ! -s /tmp/nextion-display-info.json ] \
+	&& [ -s "$OUT" ] \
 	&& grep -q '"type"[[:space:]]*:[[:space:]]*"[^"]' "$OUT" 2>/dev/null \
 	&& grep -q '"screen"[[:space:]]*:[[:space:]]*"[^"]' "$OUT" 2>/dev/null \
 	&& grep -q '"screenfw"[[:space:]]*:[[:space:]]*"[^"]' "$OUT" 2>/dev/null; then
@@ -39,52 +50,61 @@ fw=""
 screen=""
 screenfw=""
 
-# 最多盯 2 分钟：MMDVMHost 由 procd 紧接着拉起，横幅通常几秒内就出现；
+# 最多盯 2 分钟：MMDVMHost 由 procd 紧接着拉起，日志文件几秒内就会有横幅；
 # 等到超时则退回二进制内嵌的构建日期
 i=0
 while [ "$i" -lt 60 ]; do
-	# 先落盘再 grep：直接管道给 grep/head 时 logread 会因 SIGPIPE 崩掉
-	logread >/tmp/.boardinfo.log 2>/dev/null
-	# 每项只在还没抓到时赋值：logd 是环形缓冲，MMDVMHost 报错刷屏时窗口只有
-	# 20 秒左右，横幅几轮之后就被冲出去了。若每轮无条件重新赋值，等屏幕型号
-	# 的 37 秒里 ver/type 会被清成空，break 条件永远不满足，最后 type 丢失
-	# 只能退回空值（实测 screen 修好后立刻暴露的就是这个问题）。
-	# 取完整匹配会带出 “ is running”，这里只保留版本号本身
-	if [ -z "$ver" ]; then
-		ver=$(grep -o 'MMDVMHost-[0-9A-Za-z]* is running' /tmp/.boardinfo.log | sed -n 's/^\(MMDVMHost-[0-9A-Za-z]*\) .*/\1/p' | tail -1)
+	# --- MMDVM 日志文件：ver + type + fw ---
+	if [ -z "$ver" ] && [ -f "$MMDVM_LOG" ]; then
+		v=$(grep -o 'MMDVMHost-[0-9A-Za-z]* is running' "$MMDVM_LOG" 2>/dev/null | sed -n 's/^\(MMDVMHost-[0-9A-Za-z]*\) .*/\1/p' | tail -1)
+		[ -n "$v" ] && ver="$v"
 	fi
-	if [ -z "$gw" ]; then
-		gw=$(grep -o 'DMRGateway-[0-9A-Za-z]* is starting' /tmp/.boardinfo.log | sed -n 's/^\(DMRGateway-[0-9A-Za-z]*\) .*/\1/p' | tail -1)
-	fi
-	if [ -z "$type" ]; then
-		ln=$(grep -a 'MMDVM protocol version:' /tmp/.boardinfo.log | tail -1)
+	if [ -z "$type" ] && [ -f "$MMDVM_LOG" ]; then
+		ln=$(grep -a 'MMDVM protocol version:' "$MMDVM_LOG" 2>/dev/null | tail -1)
 		if [ -n "$ln" ]; then
-			# description 的第一个字段形如 MMDVM_HS_Dual_Hat-v1.5.2
-			type=$(printf '%s\n' "$ln" | sed -n 's/.*description: \([^ ]*\).*/\1/p')
-			case "$type" in
+			# description 第一个字段形如 MMDVM_HS-v1.6.0.00 或 MMDVM_HS_Dual_Hat-v1.5.2
+			raw=$(printf '%s\n' "$ln" | sed -n 's/.*description: \([^ ]*\).*/\1/p')
+			case "$raw" in
 				*-v*)
-					fw=${type#*-v}
-					type=${type%%-v*}
+					fw=${raw#*-v}
+					type=${raw%%-v*}
 					;;
 			esac
 		fi
 	fi
-	# 串口屏型号与固件版本：NextionDriver 探测成功后打印
-	#   Touch display model TJC4832K035_011R
-	#   FW 159, MCU 61699
-	# 型号去掉末尾的 _011R 之类的硬件后缀，只留 TJC4832K035
+
+	# --- DMRGateway 日志文件：gw ---
+	if [ -z "$gw" ] && [ -f "$DMR_LOG" ]; then
+		g=$(grep -o 'DMRGateway-[0-9A-Za-z]* is starting' "$DMR_LOG" 2>/dev/null | sed -n 's/^\(DMRGateway-[0-9A-Za-z]*\) .*/\1/p' | tail -1)
+		[ -z "$g" ] && g=$(grep -o 'DMRGateway-[0-9A-Za-z]* is running' "$DMR_LOG" 2>/dev/null | sed -n 's/^\(DMRGateway-[0-9A-Za-z]*\) .*/\1/p' | tail -1)
+		[ -n "$g" ] && gw="$g"
+	fi
+
+	# --- screen + screenfw ---
+	# 优先读 NextionDriver checkDisplay 成功后写的 JSON 文件（权威来源），
+	# NextionDriver 启动时自动写 /tmp/nextion-display-info.json，
+	# 换屏后只要重启 NextionDriver 或重启设备就能拿到新型号。
+	# 无条件优先读：NextionDriver JSON 比 logread 里旧日志靠谱。
+	if [ -s /tmp/nextion-display-info.json ]; then
+		s=$(sed -n 's/.*"screen":"\([^"]*\)".*/\1/p' /tmp/nextion-display-info.json)
+		f=$(sed -n 's/.*"screenfw":"\([^"]*\)".*/\1/p' /tmp/nextion-display-info.json)
+		[ -n "$s" ] && screen="$s"
+		[ -n "$f" ] && screenfw="$f"
+	fi
+	# 兜底：从 syslog 抓（NextionDriver 走 syslog）
+	if [ -z "$screen" ] || [ -z "$screenfw" ]; then
+		logread >/tmp/.boardinfo.log 2>/dev/null
+	fi
 	if [ -z "$screen" ]; then
-		m=$(grep -a 'Touch display model' /tmp/.boardinfo.log | tail -1 | sed -n 's/.*Touch display model \([^ ]*\).*/\1/p')
+		m=$(grep -a 'Touch display model' /tmp/.boardinfo.log 2>/dev/null | tail -1 | sed -n 's/.*Touch display model \([^ ]*\).*/\1/p')
 		[ -n "$m" ] && screen=${m%%_*}
 	fi
 	if [ -z "$screenfw" ]; then
-		screenfw=$(grep -a ' FW [0-9]*, MCU' /tmp/.boardinfo.log | tail -1 | sed -n 's/.* FW \([0-9]*\), MCU.*/\1/p')
+		screenfw=$(grep -a ' FW [0-9]*, MCU' /tmp/.boardinfo.log 2>/dev/null | tail -1 | sed -n 's/.* FW \([0-9]*\), MCU.*/\1/p')
 	fi
-	# 网关重启时机不受控，横幅常常早已被冲出缓冲，不能等它：
-	# Host 与板型抓到就结束，网关缺了就退回二进制内嵌日期。
-	# 屏幕两项必须一起等：NextionDriver 要先读完 30 万条呼号库（实测约 37 秒）
-	# 才会去连屏幕并打印型号，比 MMDVMHost 横幅晚得多；只看 ver/type 就 break
-	# 会让 screen 永远为空（台账 098 首版即栽在这里）。
+
+	# Host 与板型在文件里（稳定不丢），屏幕两项必须等 NextionDriver 探测完
+	# （NextionDriver 要先读完 30 万条呼号库约 37 秒）
 	[ -n "$ver" ] && [ -n "$type" ] && [ -n "$screen" ] && [ -n "$screenfw" ] && break
 	i=$((i + 1))
 	sleep 2
@@ -99,7 +119,7 @@ rm -f /tmp/.boardinfo.log
 [ -n "$screen" ] || screen="$old_screen"
 [ -n "$screenfw" ] || screenfw="$old_screenfw"
 
-# 横幅已被冲出缓冲时（例如升级后没重启服务），退回二进制内嵌的构建日期
+# 横幅没抓到时退回二进制内嵌的构建日期
 if [ -z "$ver" ]; then
 	v=$(strings /usr/bin/MMDVMHost 2>/dev/null | grep -E '^20[0-9]{6}$' | head -1)
 	[ -n "$v" ] && ver="MMDVMHost-$v"

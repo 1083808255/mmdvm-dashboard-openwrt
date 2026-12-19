@@ -1,10 +1,11 @@
 #!/bin/sh
-# MMDVMHost 的 ID 库直接共用 dashboard_ids.cache（ID<TAB>呼号，约 32 万行）：
-# 与仪表盘同一份文件，不再生成 DMRIds.lite。
-# 全量 DMRIds.dat 展开约占 58MB 堆，98MB 内存的设备会持续换页。
+# MMDVMHost 的 ID 库与仪表盘、NextionDriver 共用同一份 ids-world.csv
+# （7 列逗号分隔，按 RADIO_ID 升序，约 32 万行，含姓名/城市/国家）。
+# 三方都是只读 mmap + 二分查找，物理内存只占一份。
+# 全量 DMRIds.dat 展开约占 58MB 堆，128MB 内存的设备会持续换页，所以改用 mmap 方案。
 INI=/etc/mmdvm/MMDVM.ini
 if [ -f "$INI" ]; then
-	sed -i '/^\[DMR Id Lookup\]/,/^\[/ s|^File=.*|File=/etc/mmdvm/dashboard_ids.cache|; /^\[DMR Id Lookup\]/,/^\[/ s|^Time=.*|Time=1|' "$INI"
+	sed -i '/^\[DMR Id Lookup\]/,/^\[/ s|^File=.*|File=/etc/mmdvm/ids-world.csv|; /^\[DMR Id Lookup\]/,/^\[/ s|^Time=.*|Time=1|' "$INI"
 fi
 
 # 清理旧版每小时生成精简库的 cron 与残留文件

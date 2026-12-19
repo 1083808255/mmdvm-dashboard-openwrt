@@ -266,8 +266,10 @@ void basicFunctions() {
         } else if (TGindex<0) {
             //is it maybe a user private call ?
             TGindex=search_user_index_for_ID(nr,users,0,nmbr_users-1);
-            writelog(LOG_INFO,"- Found [%s] for ID %d",users[TGindex].data1,nr);
-            if (TGindex>=0) sprintf(TXbuffer,"t9.txt=\"Private %s\"",users[TGindex].data1);
+            if (TGindex>=0) {
+                writelog(LOG_INFO,"- Found [%s] for ID %d",users[TGindex].data1,nr);
+                sprintf(TXbuffer,"t9.txt=\"Private %s\"",users[TGindex].data1);
+            }
         } else {
             sprintf(TXbuffer,"t9.txt=\"TG%d name not found\"",nr);
         }
@@ -291,8 +293,10 @@ void basicFunctions() {
         } else if (TGindex<0) {
             //is it maybe a user private call ?
             TGindex=search_user_index_for_ID(nr,users,0,nmbr_users-1);
-            writelog(LOG_INFO,"- Found [%s] for ID %d",users[TGindex].data1,nr);
-            if (TGindex>=0) sprintf(TXbuffer,"t8.txt=\"Private %s\"",users[TGindex].data1);
+            if (TGindex>=0) {
+                writelog(LOG_INFO,"- Found [%s] for ID %d",users[TGindex].data1,nr);
+                sprintf(TXbuffer,"t8.txt=\"Private %s\"",users[TGindex].data1);
+            }
         } else {
             sprintf(TXbuffer,"t8.txt=\"TG%d name not found\"",nr);
         }
@@ -307,20 +311,20 @@ void basicFunctions() {
 
         sendCommand(TXbuffer);
 
-        user=0;
+        user=-1;
         nr=atoi(&TXbuffer[10]);
         if (nr<1000000) nr=0;  //only real ID (not 2E0... callsigns) - thanks KE7FNS
         if (nr>0) {
             user=search_user_index_for_ID(nr,users,0,nmbr_users-1);
-            writelog(LOG_DEBUG,"- Found user [%s] for ID %d",users[user].data1,nr);
+            if (user>=0) writelog(LOG_DEBUG,"- Found user [%s] for ID %d",users[user].data1,nr);
             sprintf(text,"ID %d",nr);
         } else if (strstr(TXbuffer,"Listening")==NULL) {
             TXbuffer[strlen(TXbuffer)-1]=' ';
             char* l=strchr(&TXbuffer[10], ' ');
             if (l!=NULL) l[0]=0;
             writelog(LOG_INFO,"Search for call [%s] \n",&TXbuffer[10]);
-            user=search_user_index_for_CALL(&TXbuffer[10],usersCALL_IDX,0,nmbr_users-1);
-            writelog(LOG_INFO,"- Found user [%s] for CALL %s",users[user].data1,&TXbuffer[10]);
+            user=search_user_index_for_CALL(&TXbuffer[10],NULL,0,0);
+            if (user>=0) writelog(LOG_INFO,"- Found user [%s] for CALL %s",users[user].data1,&TXbuffer[10]);
 #pragma GCC diagnostic push
 #pragma GCC diagnostic ignored "-Wstringop-truncation"
             TXbuffer[24]=0;
@@ -356,20 +360,20 @@ void basicFunctions() {
 
         sendCommand(TXbuffer);
 
-        user=0; text[0]=0;
+        user=-1; text[0]=0;
         nr=atoi(&TXbuffer[12]);
         if (nr<1000000) nr=0;  //only real ID (not 2E0... callsigns) - thanks KE7FNS
         if (nr>0) {
             user=search_user_index_for_ID(nr,users,0,nmbr_users-1);
-            writelog(LOG_DEBUG,"- Found user [%s] for ID %d",users[user].data1,nr);
+            if (user>=0) writelog(LOG_DEBUG,"- Found user [%s] for ID %d",users[user].data1,nr);
             sprintf(text,"ID %d",nr);
         } else if (strstr(TXbuffer,"Listening")==NULL) {
             TXbuffer[strlen(TXbuffer)-1]=' ';
             char* l=strchr(&TXbuffer[12], ' ');
             if (l!=NULL) l[0]=0;
             writelog(LOG_INFO,"Search for call [%s] \n",&TXbuffer[12]);
-            user=search_user_index_for_CALL(&TXbuffer[12],usersCALL_IDX,0,nmbr_users-1);
-            writelog(LOG_INFO,"- Found user [%s] for CALL %s",users[user].data1,&TXbuffer[12]);
+            user=search_user_index_for_CALL(&TXbuffer[12],NULL,0,0);
+            if (user>=0) writelog(LOG_INFO,"- Found user [%s] for CALL %s",users[user].data1,&TXbuffer[12]);
 #pragma GCC diagnostic push
 #pragma GCC diagnostic ignored "-Wstringop-truncation"
             TXbuffer[24]=0;
@@ -405,20 +409,20 @@ void basicFunctions() {
 
         sendCommand(TXbuffer);
 
-        user=0; text[0]=0;
+        user=-1; text[0]=0;
         nr=atoi(&TXbuffer[12]);
         if (nr<1000000) nr=0;  //only real ID (not 2E0... callsigns) - thanks KE7FNS
         if (nr>0) {
             user=search_user_index_for_ID(nr,users,0,nmbr_users-1);
-            writelog(LOG_DEBUG,"- Found user [%s] for ID %d",users[user].data1,nr);
+            if (user>=0) writelog(LOG_DEBUG,"- Found user [%s] for ID %d",users[user].data1,nr);
             sprintf(text,"ID %d",nr);
         } else if (strstr(TXbuffer,"Listening")==NULL) {
             TXbuffer[strlen(TXbuffer)-1]=' ';
             char* l=strchr(&TXbuffer[12], ' ');
             if (l!=NULL) l[0]=0;
             writelog(LOG_INFO,"Search for call [%s] \n",&TXbuffer[12]);
-            user=search_user_index_for_CALL(&TXbuffer[12],usersCALL_IDX,0,nmbr_users-1);
-            writelog(LOG_INFO,"- Found user [%s] for CALL %s",users[user].data1,&TXbuffer[12]);
+            user=search_user_index_for_CALL(&TXbuffer[12],NULL,0,0);
+            if (user>=0) writelog(LOG_INFO,"- Found user [%s] for CALL %s",users[user].data1,&TXbuffer[12]);
 #pragma GCC diagnostic push
 #pragma GCC diagnostic ignored "-Wstringop-truncation"
             TXbuffer[24]=0;

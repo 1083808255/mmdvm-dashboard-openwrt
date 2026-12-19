@@ -57,7 +57,7 @@ char dashPort[100];
 char dashboardLink[100];
 char configFile1[200],configFile2[200];
 char datafiledir[500];
-char groupsFile[100],usersFile[100];
+char groupsFile[100],usersFile[100],cnFile[100];
 char groupsFileSrc[200],usersFileSrc[200];
 int verbose, screenLayout;
 char OSname[100],PIname[100];
@@ -73,8 +73,8 @@ unsigned int RXfrequency,TXfrequency;
 char location[90];
 unsigned char tempInF;
 group_t groups[MAXGROUPS];
-user_t users[MAXUSERS];
-user_call_idx_t usersCALL_IDX[MAXUSERS];
+/* 只保留最近查到的 USER_CACHE 条，库本体 mmap 共享，不再整份驻留堆 */
+user_t users[USER_CACHE];
 int nmbr_groups, nmbr_users;
 
 int signal_action = 0;
@@ -112,12 +112,6 @@ char sockRXbuffertemp[1024];
    否则分块握手永远等不到应答。 */
 unsigned char RAWRXbuffer[2048];
 int RAWRXtail=0;
-
-/* 上下行标识字符。上行（屏幕 -> 仪表盘）每帧以它开头，仪表盘据此确认数据来源。
-   0x01 不是合法的 Nextion 指令起始字符，屏幕不会误解。 */
-#define DASH_MARK      "\x01@D"
-#define DASH_MARK_LEN  3
-#define DASH_MARK_CH   0x01
 
 int open_nextion_serial_port(char* devicename, long BAUD);
 void checkListeningSocket(void);
@@ -158,16 +152,24 @@ void writelog(int level, char *fmt, ...)
 
 /* 统一的屏幕写入：串口直连走 fd2，modem 模式走 MMDVM 透传帧。
    modem 模式下 MMDVM.ini 必须有 [Transparent Data] Enable=1 且 sendFrameType=1，
-   MMDVMHost 才会把 0x80 帧原样转给 STM32 的 UART2（CTA 全透传，无长度截断）。
-   刷 .tft 时也走这里：数据块按 128 字节分片，不经 sendCommand 的 FF FF FF 分包逻辑。 */
-static int screen_write(const unsigned char *buf, int len) {
+   MMDVMHost 才会把透传帧原样转给 STM32（CTA 全透传，无长度截断）。
+   ch 是 MMDVM 帧类型：
+     0x80 = 业务数据（MMDVMHost 与屏幕的显示数据，STM32 常态写 UART2）
+     0x82 = 仪表盘通道（仪表盘推给屏幕的文本，STM32 单独暂存后按整条指令搬出）
+   两条流在 STM32 内各走各的缓冲，互不覆盖。 */
+static int screen_write_ch(const unsigned char *buf, int len, unsigned char ch) {
     if (fd2 > 0)
         return write(fd2, buf, len);
-    return sendScreenRaw(buf, len) ? len : -1;
+    return sendScreenRawCh(buf, len, ch) ? len : -1;
+}
+
+static int screen_write(const unsigned char *buf, int len) {
+    return screen_write_ch(buf, len, 0x80);
 }
 
 /* 统一的屏幕读取：串口直连读 fd2；modem 模式从 RAWRXbuffer 取
-   （checkListeningSocket() 已把 0x80 透传帧的 payload 追加进去）。 */
+   （checkListeningSocket() 已把上行帧的 payload 追加进去）。
+   上行帧的三种前缀（0x82 仪表盘通道、0x80 串口直通、0x90 透传）都在那里剥掉。 */
 static int screen_read(unsigned char *buf, int len) {
     int n, i;
     if (fd2 > 0)
@@ -181,14 +183,18 @@ static int screen_read(unsigned char *buf, int len) {
     return n;
 }
 
-void sendCommand(char *cmd){
+/* ch 选择下发通道：
+     0x80 = 业务数据（NextionDriver 自己生成的显示内容、刷屏数据块）
+     0x82 = 仪表盘通道（dashFeed 转来的仪表盘指令）
+   STM32 把 0x82 单独暂存，按整条指令边界搬进 UART2，不会和 0x80 的数据交错。 */
+static void sendCommandCh(char *cmd, unsigned char ch){
     if (strlen(cmd)>0) {
         char tmp[1000];
         snprintf(tmp, sizeof(tmp), "%s", cmd);
         int n = strlen(tmp);
         tmp[n++] = (char)0xFF; tmp[n++] = (char)0xFF; tmp[n++] = (char)0xFF;
-        if (screen_write((const unsigned char*)tmp, n) > 0) {
-            writelog(LOG_DEBUG," TX:  %s",cmd);
+        if (screen_write_ch((const unsigned char*)tmp, n, ch) > 0) {
+            writelog(LOG_DEBUG," TX(%02X):  %s",ch,cmd);
             if (fd2 > 0) {
                 if (screenLayout==4)
                     usleep(87*(strlen(cmd)+1));     // High speed, should be the low number
@@ -199,6 +205,10 @@ void sendCommand(char *cmd){
         addLH(cmd);
     }
     if (!become_daemon)fflush(NULL);
+}
+
+void sendCommand(char *cmd){
+    sendCommandCh(cmd, 0x80);
 }
 
 
@@ -389,7 +399,8 @@ void updateDisplay(void) {
 
 /* 处理从仪表盘虚拟串口读到的数据。
    按 FF FF FF 结尾切出完整指令，逐条转给屏幕。
-   仪表盘写入时可以带 "\x01@D" 前缀，收指令前先剥掉它。
+   不加任何私有协议：仪表盘写什么就是什么，这里只做切包和补 FF FF FF，
+   发下去时统一封成 0x82 通道，STM32 单独暂存后按整条指令搬进 UART2。
    不完整的尾巴丢弃：仪表盘每次写入都是完整指令，跨读取的碎片没有意义。 */
 static void dashFeed(char *buf, int len)
 {
@@ -412,9 +423,7 @@ static void dashFeed(char *buf, int len)
 
         buf[end]=0;
         cmd=buf+pos;
-        if (((end-pos)>=DASH_MARK_LEN) && (memcmp(cmd,DASH_MARK,DASH_MARK_LEN)==0))
-            cmd+=DASH_MARK_LEN;
-        if (*cmd) sendCommand(cmd);
+        if (*cmd) sendCommandCh(cmd, 0x82);
         pos=end+3;
         /* Nextion 指令通常跟一个 0xFF 结尾字节，跳过它 */
         if (pos<len && (unsigned char)buf[pos]==0xFF) pos++;
@@ -427,10 +436,10 @@ void handleButton(int received) {
     int response,resNmbr, ok;
     FILE *ls;
 
-    /* 屏幕回传的数据全部直发给仪表盘。
+    /* 屏幕回传的数据全部直发给仪表盘，不加任何私有前缀。
        MMDVMHost 的 Nextion 驱动是只写不读的（Nextion.cpp 没有任何 read()），
        所以屏幕回传对 MMDVMHost 没有任何用处，转发给仪表盘不会影响它。
-       屏幕上的按键、触摸、配置页变更都从这里出去。
+       屏幕上的按键、触摸、配置页变更都从这里出去，字节内容与屏幕串口上完全一致。
        注意：MMDVMHost 启动时会发 bkcmd=0 关掉屏幕主动上报，
        main() 在开了仪表盘串口时会补发 bkcmd=3 重新打开。
        这里不 return，原版按键处理照常执行。 */
@@ -438,7 +447,6 @@ void handleButton(int received) {
         unsigned char out[160];
         int n=0, i, wr;
 
-        out[n++]=DASH_MARK_CH;          /* 上行标识，仪表盘据此区分来源 */
         for (i=0; (i<received) && (n<156); i++)
             out[n++]=RXbuffer[i];
         out[n++]=0xFF; out[n++]=0xFF; out[n++]=0xFF;
@@ -665,6 +673,7 @@ void checkListeningSocket(void) {
     writelog(LOG_DEBUG,"Got %d bytes from %s",numbytes, inet_ntop(their_addr.ss_family, get_in_addr((struct sockaddr *)&their_addr), a, sizeof a));
     switch ((unsigned int)sockRXbuffertemp[0]) {
         case 0x80:    writelog(LOG_DEBUG,"Origin : serial passthrough"); break;
+        case 0x82:    writelog(LOG_DEBUG,"Origin : dashboard channel"); break;
         case 0x90:    writelog(LOG_DEBUG,"Origin : transparent data"); break;
         default : writelog(LOG_DEBUG,"Origin unknown (%02X)",sockRXbuffertemp[0]); break;
     }
@@ -686,21 +695,32 @@ void checkListeningSocket(void) {
        刷 .tft 时屏幕只回单个 0x05，没有 FF FF FF 结束符，
        下面的 ENDMRKR 切包逻辑收不到它，必须由 screen_read() 从这里取。
 
-       首字节是帧类型，两种都要认：
-         0x80 = 串口直通帧
+       首字节是帧类型，三种都要认（都是 1 字节前缀 + 裸 payload）：
+         0x82 = 仪表盘通道上行。STM32 常态把屏幕所有主动上报封成 0x82，
+                这是当前的主通路（触摸事件、配置页回传、get 应答）。
+         0x80 = 串口直通帧。MMDVMHost 的 Nextion 显示数据下行用 0x80，
+                上行方向在刷机态以外的极端情况下也可能出现，保留兼容。
          0x90 = MMDVMHost 转发帧。MMDVMHost 收到 STM32 上行的 0x80 SERIAL_DATA
                 后，会重新打包成 0x90 前缀再发到本端口（见 Modem.cpp 的
                 "bring the Nextion Button Pushes back to life" 分支）。
-                只认 0x80 的话上行数据永远进不了裸队列，
-                checkDisplay() 三次 connect 全部超时，稳定报
-                "No Nextion display found."。 */
-    if (numbytes > 1) {
+                漏认任何一种，checkDisplay() 三次 connect 都会超时，
+                稳定报 "No Nextion display found."。 */
+    /* 逐条剥掉帧类型字节。一条屏幕回包（如 comok）可能被 STM32 拆成多个
+       0x82 帧上传，MMDVMHost 逐帧转发成多个 UDP 包；如果只在 handleButton
+       里剥首字节，后续帧的类型字节会混进回包文本，仪表盘收到的是
+       "c 82 omo 82 k ..." 这种夹字节内容，screen-info 匹配不到 comok。
+       每条 datagram 的裸 payload 同时存入 RAWRXbuffer（刷机 0x05 等无结尾符）。 */
+    if (numbytes > 0) {
         unsigned char frameType = (unsigned char)sockRXbuffertemp[sockRXtail];
-        if ((frameType == 0x80) || (frameType == 0x90)) {
+        if ((frameType == 0x82) || (frameType == 0x80) || (frameType == 0x90)) {
             int pn = numbytes - 1;
-            if (RAWRXtail + pn > (int)sizeof(RAWRXbuffer)) RAWRXtail = 0;
-            memcpy(RAWRXbuffer + RAWRXtail, &sockRXbuffertemp[sockRXtail + 1], pn);
-            RAWRXtail += pn;
+            if (pn > 0) {
+                if (RAWRXtail + pn > (int)sizeof(RAWRXbuffer)) RAWRXtail = 0;
+                memcpy(RAWRXbuffer + RAWRXtail, &sockRXbuffertemp[sockRXtail + 1], pn);
+                RAWRXtail += pn;
+                memmove(&sockRXbuffertemp[sockRXtail], &sockRXbuffertemp[sockRXtail + 1], pn);
+            }
+            numbytes = pn;
         }
     }
 
@@ -710,10 +730,9 @@ void checkListeningSocket(void) {
 
         s=strstr(sockRXbuffertemp,ENDMRKR);
         while (s!=NULL) {
-//            printf("Found %s\n",sockRXbuffertemp+1);
             s[0]=0;
-            memcpy(RXbuffer,sockRXbuffertemp+1,strlen(sockRXbuffertemp));
-            handleButton(strlen(sockRXbuffertemp)-1);
+            memcpy(RXbuffer,sockRXbuffertemp,strlen(sockRXbuffertemp));
+            handleButton(strlen(sockRXbuffertemp));
             sockRXtail-=(strlen(sockRXbuffertemp)+3);
             memmove(&sockRXbuffertemp,&s[3],512);
             s=strstr(sockRXbuffertemp,ENDMRKR);
@@ -792,6 +811,12 @@ int open_nextion_serial_port(char* devicename, long BAUD)
 }
 
 
+/* ptym_open 顺带打开的从端 fd，全部保留不关闭。
+   主端写数据时如果从端没有任何进程打开，内核会返回 EIO 把数据丢掉，
+   所以自己一直持有一个从端句柄，仪表盘/MMDVMHost 还没连上来时也不会丢包。 */
+static int slave_fds[4];
+static int slave_fd_count = 0;
+
 int ptym_open(char *pts_name, char *pts_name_s , int pts_namesz)
 {
     char *ptr;
@@ -816,7 +841,31 @@ int ptym_open(char *pts_name, char *pts_name_s , int pts_namesz)
         return(-4);
     }
     strncpy(pts_name_s, ptr, pts_namesz);
-    pts_name[pts_namesz - 1] = '\0';
+    pts_name_s[pts_namesz - 1] = '\0';
+
+    /* 关键：把从端设成 raw 模式。
+       Linux 的 pty 从端默认是 canonical 模式（ICANON 打开、ECHO 打开），
+       而屏幕指令（connect）和回包（comok,...）都是二进制、不带换行符，
+       在 canonical 模式下会一直压在行规程缓冲里等换行，
+       永远不交付给读端 —— 表现为 read()/poll() 一直超时、一个字节都拿不到。
+       行规程挂在从端上，所以必须打开从端后对从端 tcsetattr，
+       对主端设置是无效的。 */
+    {
+        int sfd = open(pts_name_s, O_RDWR | O_NOCTTY);
+        if (sfd >= 0) {
+            struct termios tio;
+            if (tcgetattr(sfd, &tio) == 0) {
+                cfmakeraw(&tio);
+                tio.c_cc[VMIN] = 0;
+                tio.c_cc[VTIME] = 0;
+                tcsetattr(sfd, TCSANOW, &tio);
+            }
+            if (slave_fd_count < (int)(sizeof(slave_fds)/sizeof(slave_fds[0])))
+                slave_fds[slave_fd_count++] = sfd;   /* 故意不关闭 */
+            else
+                close(sfd);
+        }
+    }
 
     return(fdm);
 }
@@ -1104,6 +1153,19 @@ int main(int argc, char *argv[])
 
     flash=checkDisplay(model);
     if (flash==0) writelog(LOG_ERR,"No Nextion display found.");
+    else {
+        /* 把屏幕型号/固件写到共享文件（tmpfs，重启自然失效），
+           仪表盘每次进电台信息页面直接读，不用自己探测屏幕。 */
+        FILE *df = fopen("/tmp/nextion-display-info.json", "w");
+        if (df) {
+            char m[40]={0};
+            strncpy(m, DisplayInfo[3], sizeof(m)-1);
+            char *us = strchr(m, '_'); if (us) *us=0;
+            fprintf(df, "{\"screen\":\"%s\",\"screenfw\":\"%s\",\"flashKb\":%d,\"t\":%ld}\n",
+                    m, DisplayInfo[4], flash/1024, (long)time(NULL));
+            fclose(df);
+        }
+    }
 
     sendCommand("bkcmd=0");
     sendCommand("sleep=0");

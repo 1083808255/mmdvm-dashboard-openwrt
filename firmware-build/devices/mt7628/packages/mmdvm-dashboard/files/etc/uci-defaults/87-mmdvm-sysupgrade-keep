@@ -7,12 +7,13 @@ CONF=/etc/sysupgrade.conf
 for p in \
 	/etc/mmdvm/dashboard.json \
 	/etc/mmdvm/livecfg.json \
-	/etc/mmdvm/dashboard-ota.json \
 	/etc/mmdvm/MMDVM.ini \
 	/etc/mmdvm/DMRGateway.ini \
-	/etc/mmdvm/dashboard_ids.cache \
+	/etc/mmdvm/ids-world.csv \
 	/etc/mmdvm/dashboard_ids_by_call \
-	/etc/mmdvm/ids-cn.csv
+	/etc/mmdvm/ids-cn.csv \
+	/etc/mmdvm/screen-last.json \
+	/etc/mmdvm/screen-baud
 do
 	grep -qxF "$p" "$CONF" || echo "$p" >> "$CONF"
 done

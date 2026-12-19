@@ -1,0 +1,21 @@
+#!/bin/sh
+# 内存保护守护默认配置与开机自启
+# 阈值单位 kB，均为 MemAvailable：
+#   warn_kb     低于此值释放页缓存并停用实时语音推流（dmrstreamd）
+#   crit_kb     低于此值再停用 4G 信号监控（air780e-monitor）
+#   recover_kb  高于此值并持续一段时间后按相反顺序恢复
+# MMDVMHost 与 NextionDriver 不受影响：前者是本机主功能，后者是前者的串口依赖。
+[ -f /etc/config/mmdvmguard ] || {
+	touch /etc/config/mmdvmguard
+	uci set mmdvmguard.main=mmdvmguard
+	uci set mmdvmguard.main.enabled='1'
+	uci set mmdvmguard.main.warn_kb='10240'
+	uci set mmdvmguard.main.crit_kb='6144'
+	uci set mmdvmguard.main.recover_kb='14336'
+	uci set mmdvmguard.main.host_rss_kb='32768'
+	uci commit mmdvmguard
+}
+
+[ "$(uci -q get mmdvmguard.main.enabled)" = "1" ] || exit 0
+[ -x /etc/init.d/mmdvm-memguard ] && /etc/init.d/mmdvm-memguard enable
+exit 0

@@ -10,3 +10,11 @@
 firmware-build/devices/*/packages/*/files/etc/init.d/* text eol=lf
 firmware-build/devices/*/packages/*/files/usr/bin/* text eol=lf
 firmware-build/devices/*/build-firmware-*.sh text eol=lf
+# 包内覆盖源码（如 UserDB.cpp/h）必须 LF：交叉编译在 Linux 构建机上执行，
+# CRLF 会被 gcc 视为行尾脏字符，注释里的换行也会错位。
+firmware-build/devices/*/packages/*/src/*.cpp text eol=lf
+firmware-build/devices/*/packages/*/src/*.h text eol=lf
+firmware-build/devices/*/packages/*/src/*.c text eol=lf
+# 安装到设备 /etc 的 ini 同理：CRLF 会让解析出的值带上 \r
+firmware-build/devices/*/packages/*/files/*.ini text eol=lf
+firmware-build/devices/*/packages/*/files/usr/share/*/*.template text eol=lf

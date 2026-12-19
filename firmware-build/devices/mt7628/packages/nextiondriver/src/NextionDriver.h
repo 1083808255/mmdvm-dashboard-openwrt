@@ -32,10 +32,15 @@
 #define CONFIGFILE_NEXTIONDRIVER	"/etc/NextionDriver.ini"
 #define GROUPSFILE			"groups.txt"
 #define GROUPSFILESRC			"https://api.brandmeister.network/v1.0/groups/"
-#define USERSFILE			"users.csv"
+/* 呼号库改为与 MMDVMHost、仪表盘共用同一份：全球库 7 列（含姓名/城市/国家），
+   中文库 ids-cn.csv 同格式但中文区 ID 优先，两份都只做只读 mmap。 */
+#define USERSFILE			"ids-world.csv"
+#define CNFILE				"ids-cn.csv"
 #define USERSFILESRC			"https://www.radioid.net/static/user.csv"
 #define MAXGROUPS	2500
-#define MAXUSERS	300000
+/* 呼号库不再整份读进内存：改为 mmap 库文件 + 二分查找，
+   这里只保留最近查到的若干条，供各界面直接引用。 */
+#define USER_CACHE	32
 
 #define MODEM_DISPLAY 0
 #define MMDVM_DISPLAY 1
@@ -61,6 +66,7 @@ typedef struct userdata
     char *data5;
 } user_t;
 
+/* 呼号索引已改为 mmap 直查，这个类型只用于保持上游函数签名不变 */
 typedef struct user_idx_data{
 	char *call;
 	int nr;
@@ -81,17 +87,15 @@ extern int check;
 extern char ipaddr[100];
 extern int modeIsEnabled[20];
 extern int netIsActive[10];
-extern char groupsFile[100],usersFile[100];
+extern char groupsFile[100],usersFile[100],cnFile[100];
 extern char groupsFileSrc[200],usersFileSrc[200];
 extern group_t groups[MAXGROUPS];
-extern user_t users[MAXUSERS];
+extern user_t users[USER_CACHE];
 extern int nmbr_groups, nmbr_users;
 
 extern unsigned int RXfrequency,TXfrequency;
 extern char location[90];
 extern unsigned char tempInF;
-
-extern user_call_idx_t usersCALL_IDX[MAXUSERS];
 
 extern char remotePort[10],localPort[10];
 extern int transparentIsEnabled,sendFrameType;

@@ -4,10 +4,10 @@ START=96
 STOP=10
 
 start() {
-	[ -s /etc/mmdvm/dashboard_ids.cache ] && [ -s /etc/mmdvm/ids-cn.csv ] && return 0
+	[ -s /etc/mmdvm/ids-world.csv ] && [ -s /etc/mmdvm/ids-cn.csv ] && return 0
 	# 首次开机时 WiFi/DHCP 还没就绪，立即下载必然失败且不再重试：
 	# 先等上游网络可用，再等 10 分钟，失败就放弃，交给每日 02:50 的 cron。
-	# 下载后 MMDVMHost 会在下一个 Time 周期自动重载 cache；nice 19 保证它优先。
+	# 下载后 MMDVMHost 会在下一个 Time 周期自动重载库；nice 19 保证它优先。
 	( /usr/bin/mmdvm-net-wait && sleep 600 && nice -n 19 /usr/bin/mmdvm-ids-github-sync ) >/dev/null 2>&1 &
 }
 

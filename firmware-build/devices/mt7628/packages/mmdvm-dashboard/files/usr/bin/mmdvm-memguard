@@ -1,0 +1,231 @@
+#!/bin/sh
+# MMDVM 内存保护守护（7628 集成盒子）
+#
+# 单核 580MHz + 128MB 内存，内存耗尽时系统会长时间卡在页回收与换页上，
+# 表现为整机失去响应（面板打不开、串口不刷新），只能断电。
+# 这里按 MemAvailable 分级释放内存，只动「附加功能」，不碰主链路：
+#
+#   warn     < 10MB（连续 2 次）  释放页缓存，停 dmrstreamd（实时语音解码最占内存）
+#   critical <  6MB（连续 2 次）  再停 air780e-monitor（4G 信号轮询）
+#   recover  > 14MB（连续 6 次）  按相反顺序恢复
+#
+# 明确不停 MMDVMHost 与 NextionDriver：
+#   - MMDVMHost 是本机主功能，停掉等于掉通联；
+#   - MMDVMHost 的 [Nextion] Port 指向 NextionDriver 创建的 /dev/ttyNextionDriver，
+#     停掉 NextionDriver 会让它读串口失败；而 procd 重启 MMDVMHost 时不会重跑
+#     init 脚本，symlink 没人重建，会直接进入崩溃循环，比内存紧张更糟。
+# 因此内存再紧也只停「可停可起」的附加服务，剩下的交给 drop_caches 与 OOM 优先级。
+#
+# 只有本脚本停掉的服务才会被它重新拉起（/tmp 下留标记），
+# 用户在面板里手动停用的服务不会被动到。
+#
+# 阈值可用 /etc/config/mmdvmguard 覆盖：
+#   uci set mmdvmguard.main.warn_kb=10240
+
+STATE_DIR=/tmp/mmdvm-memguard
+PIDFILE=/tmp/mmdvm-memguard.pid
+STATUS="$STATE_DIR/status.json"
+
+# 每次检查间隔（秒）
+INTERVAL=10
+# 连续多少次越线才动作：单次采样会被突发分配（如一次固件下载）打偏
+HIT_NEED=2
+# 恢复需要连续多少次达标：回差 + 持续观察，避免在阈值附近反复启停
+OK_NEED=6
+
+WARN_KB=10240
+CRIT_KB=6144
+RECOVER_KB=14336
+# MMDVMHost 的常驻内存告警线（改造后应稳定在 8MB 上下，明显超出说明有泄漏）
+HOST_RSS_KB=32768
+
+# 可停用的附加服务（按「越靠后越舍不得停」排列）
+SVC_LIST="dmrstreamd air780e-monitor"
+
+cfg_get() {
+	v=$(uci -q get "mmdvmguard.main.$1" 2>/dev/null)
+	[ -n "$v" ] && echo "$v"
+}
+
+load_cfg() {
+	v=$(cfg_get warn_kb);     [ -n "$v" ] && WARN_KB=$v
+	v=$(cfg_get crit_kb);     [ -n "$v" ] && CRIT_KB=$v
+	v=$(cfg_get recover_kb);  [ -n "$v" ] && RECOVER_KB=$v
+	v=$(cfg_get host_rss_kb); [ -n "$v" ] && HOST_RSS_KB=$v
+}
+
+# MemAvailable 优先；老内核没有该字段时用 Free+Buffers+Cached 估算
+mem_avail() {
+	a=$(awk '/^MemAvailable:/{print $2; exit}' /proc/meminfo 2>/dev/null)
+	if [ -z "$a" ]; then
+		a=$(awk '/^MemFree:/{f=$2}/^Buffers:/{b=$2}/^Cached:/{c=$2}END{print f+b+c}' /proc/meminfo 2>/dev/null)
+	fi
+	echo "${a:-0}"
+}
+
+# 只处理本脚本停掉的服务：标记文件是我们写的，恢复后立即删除
+svc_stopped_by_us() { [ -f "$STATE_DIR/$1.stopped" ]; }
+
+# 服务是否在运行：init 脚本名与进程名不一定一致，逐个试
+svc_running() {
+	case "$1" in
+		dmrstreamd)      pidof dmrstreamd >/dev/null 2>&1 ;;
+		air780e-monitor) pidof air780e-monitor >/dev/null 2>&1 ;;
+		*)               pidof "$1" >/dev/null 2>&1 ;;
+	esac
+}
+
+stop_svc() {
+	s=$1
+	[ -x "/etc/init.d/$s" ] || return 0
+	svc_running "$s" || return 0
+	/etc/init.d/"$s" stop >/dev/null 2>&1
+	touch "$STATE_DIR/$s.stopped"
+	logger -t mmdvm-memguard "内存不足，已停用 $s"
+}
+
+start_svc() {
+	s=$1
+	svc_stopped_by_us "$s" || return 0
+	rm -f "$STATE_DIR/$s.stopped"
+	[ -x "/etc/init.d/$s" ] || return 0
+	/etc/init.d/"$s" start >/dev/null 2>&1
+	logger -t mmdvm-memguard "内存已恢复，重新启用 $s"
+}
+
+# 页缓存可以随时丢弃，丢完立刻回收几十 MB，且不影响正在运行的程序
+drop_caches() {
+	sync
+	echo 3 > /proc/sys/vm/drop_caches 2>/dev/null
+	logger -t mmdvm-memguard "内存不足，已释放页缓存"
+}
+
+# OOM 真正发生时，让内核优先挑附加服务，保住 MMDVMHost 与屏幕驱动。
+# 服务被 respawn 拉起后分值会重置，所以每轮都重设一次（成本可忽略）。
+oom_guard() {
+	for p in $(pidof MMDVMHost); do
+		echo -500 > "/proc/$p/oom_score_adj" 2>/dev/null
+	done
+	for p in $(pidof NextionDriver); do
+		echo -300 > "/proc/$p/oom_score_adj" 2>/dev/null
+	done
+	for n in $SVC_LIST; do
+		for p in $(pidof "$n"); do
+			echo 500 > "/proc/$p/oom_score_adj" 2>/dev/null
+		done
+	done
+}
+
+# MMDVMHost 常驻内存只做告警：真要回收只能靠重启它，而重启会中断通联，
+# 交给用户判断。改造后应稳定在 8MB 上下，持续超出说明有新的泄漏。
+host_rss_check() {
+	rss=0
+	for p in $(pidof MMDVMHost); do
+		r=$(awk '/^VmRSS:/{print $2}' "/proc/$p/status" 2>/dev/null)
+		[ -n "$r" ] && rss=$r
+	done
+	[ "$rss" -gt 0 ] 2>/dev/null || return 0
+	if [ "$rss" -gt "$HOST_RSS_KB" ]; then
+		# 每次越线只记一条，避免日志被刷满
+		[ -f "$STATE_DIR/rss.warned" ] && return 0
+		touch "$STATE_DIR/rss.warned"
+		logger -t mmdvm-memguard "MMDVMHost 常驻内存 ${rss}kB 超过告警线 ${HOST_RSS_KB}kB"
+	elif [ "$rss" -lt $((HOST_RSS_KB - 4096)) ]; then
+		rm -f "$STATE_DIR/rss.warned"
+	fi
+}
+
+write_status() {
+	level=$1; avail=$2
+	stopped=""
+	for s in $SVC_LIST; do
+		svc_stopped_by_us "$s" && stopped="$stopped\"$s\","
+	done
+	printf '{"level":"%s","avail_kb":%s,"stopped":[%s],"t":%s}\n' \
+		"$level" "$avail" "${stopped%,}" "$(date +%s)" > "$STATUS.tmp" 2>/dev/null \
+		&& mv "$STATUS.tmp" "$STATUS" 2>/dev/null
+}
+
+loop() {
+	hit_warn=0
+	hit_crit=0
+	ok_cnt=0
+	while :; do
+		avail=$(mem_avail)
+		oom_guard
+		host_rss_check
+
+		if [ "$avail" -lt "$CRIT_KB" ]; then
+			hit_crit=$((hit_crit + 1))
+			hit_warn=$((hit_warn + 1))
+			ok_cnt=0
+		elif [ "$avail" -lt "$WARN_KB" ]; then
+			hit_warn=$((hit_warn + 1))
+			hit_crit=0
+			ok_cnt=0
+		else
+			hit_warn=0
+			hit_crit=0
+			if [ "$avail" -gt "$RECOVER_KB" ]; then
+				ok_cnt=$((ok_cnt + 1))
+			else
+				ok_cnt=0
+			fi
+		fi
+
+		# 警告：先丢页缓存（无副作用、回收最快），再停实时语音推流
+		if [ "$hit_warn" -ge "$HIT_NEED" ]; then
+			drop_caches
+			stop_svc dmrstreamd
+			hit_warn=0
+		fi
+		# 危急：继续停 4G 信号轮询（纯监控功能）
+		if [ "$hit_crit" -ge "$HIT_NEED" ]; then
+			drop_caches
+			stop_svc air780e-monitor
+			hit_crit=0
+		fi
+		# 恢复：按相反顺序，4G 监控先回来，推流最后回来
+		if [ "$ok_cnt" -ge "$OK_NEED" ]; then
+			ok_cnt=0
+			start_svc air780e-monitor
+			start_svc dmrstreamd
+		fi
+
+		# 显示用的级别按当前采样直接判定，不跟动作次数走：
+		# 动作有迟滞（连续 2 次才动手），但页面要反映此刻的真实水位
+		if [ "$avail" -lt "$CRIT_KB" ]; then
+			write_status critical "$avail"
+		elif [ "$avail" -lt "$WARN_KB" ]; then
+			write_status warn "$avail"
+		else
+			write_status ok "$avail"
+		fi
+		# sleep 放后台再 wait：前台 sleep 会吞掉信号，TERM 要等满 10 秒才处理，
+		# 面板里「停止」看起来就是没反应。后台 wait 可被信号立即打断。
+		sleep "$INTERVAL" &
+		wait $!
+	done
+}
+
+mkdir -p "$STATE_DIR"
+# 单实例：面板里反复 start 不应叠加多个守护进程。
+# 只认 pidfile 不够——pidfile 被删过、或 trap 在异常退出时先清掉文件，
+# 都会让下一份守护以为自己是唯一实例，结果多个进程按不同阈值轮流写 status.json，
+# 页面水位就会来回跳（实测同时存在 5 份）。
+# 这里扫 /proc/*/cmdline 兜底判断。不能用 ps|awk 匹配命令行：
+# awk 脚本正文里就写着这个路径，会匹配到 awk 自己，把自己当成「已有实例」直接退出。
+for d in /proc/[0-9]*; do
+	[ "$d" = "/proc/$$" ] && continue
+	[ -r "$d/cmdline" ] || continue
+	case "$(tr '\0' ' ' < "$d/cmdline" 2>/dev/null)" in
+		*"/usr/bin/mmdvm-memguard"*) exit 0 ;;
+	esac
+done
+echo $$ > "$PIDFILE"
+# 只在 pidfile 仍指向自己时才删，避免退出时误删新实例的 pidfile。
+# TERM/INT 必须显式 exit：trap 处理完默认会继续往下跑，守护进程就停不掉了。
+trap '[ "$(cat "$PIDFILE" 2>/dev/null)" = "$$" ] && rm -f "$PIDFILE"' EXIT
+trap '[ "$(cat "$PIDFILE" 2>/dev/null)" = "$$" ] && rm -f "$PIDFILE"; exit 0' TERM INT
+load_cfg
+loop

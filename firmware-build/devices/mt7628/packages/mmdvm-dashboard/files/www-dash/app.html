@@ -590,7 +590,7 @@ select.inp{appearance:auto;-webkit-appearance:auto}
 .port-dropdown.show{display:block}
 .port-dropdown .port-opt{padding:9px 12px;cursor:pointer;font-size:15px;color:var(--text);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 /* I2C 地址下拉：宽度按内容展开，右侧显示设备说明 */
-#basic-modemaddr-dropdown{right:auto;min-width:210px}
+#basic-screenaddr-dropdown,#basic-modemaddr-dropdown{right:auto;min-width:210px}
 .port-dropdown .port-opt .addr-note{margin-left:10px;color:var(--faint);font-size:12px}
 .port-dropdown .port-opt:hover{background:var(--hover)}
 /* 基本信息说明文字：（内容）小字号；单双工说明与身份信息提示保持相同的上间距 */
@@ -679,16 +679,37 @@ select.inp{appearance:auto;-webkit-appearance:auto}
 @media (min-width:861px){ .radio-nets{display:none} }
 /* 电台信息：电脑版呼号与 ID、收发频率各合并为一行 */
 #view-radio .r-pc{display:none}
-/* 呼号库一行：版本内容左移 25px，更新按钮紧随内容右侧 */
+/* 固件相关行：内在左，「更新」按钮贴右，两者垂直居中对齐。
+   按钮比文字高，用 center 对齐才不会出现文字贴在行顶的错位感。
+   行内只放版本号与按钮；「有更新」「已是最新」这类状态只在点开弹窗后显示。 */
+.fw-cell{display:flex;align-items:center;gap:10px;min-width:0}
+.fw-cell .fw-main{flex:0 1 auto;min-width:0;margin-left:0}
+/* 热点板类型整段左移，比其余两行多移一段 */
+.fw-cell .fw-main.fw-main-big{margin-left:0}
+/* 「更新」按钮紧跟在信息右侧，不再贴到行尾 */
+.fw-cell > .btn{flex:none}
+/* 屏幕型号/固件版本行：与纯文本行（频率、Host/DMR 网关版本）的值左边缘对齐 */
+#radio-screen-ver{white-space:nowrap;display:inline-block;margin-left:0}
+#radio-screen-ver .fw-verpart{margin-left:0}
+#radio-fw-ver{display:inline-block;margin-left:0}
+/* 呼号库一行：结构与固件行一致，信息在左、「更新」按钮紧随信息右侧，
+   与纯文本行（频率、Host/DMR 网关版本）的值左边缘对齐 */
 .ids-cell{display:flex;align-items:center;gap:10px;min-width:0}
-.ids-cell #radio-ids-ver{flex:0 0 auto;margin-left:-25px}
-.ids-cell #radio-ids-btn{flex:none}
-/* 手机版：「更新中…」状态独占一行，显示在版本与更新按钮下方 */
+.ids-cell .ids-main{flex:0 1 auto;min-width:0;margin-left:0;line-height:1.5}
+.ids-cell > .btn{flex:none}
+.ids-cell #radio-ids-state{margin-left:0}
+.ids-cell #radio-ids-state:empty{display:none}
+/* 手机版：呼号库的「更新中…」另起一行贴在信息下方 */
 @media (max-width:860px){
-  .ids-cell{flex-wrap:wrap;row-gap:4px}
-  .ids-cell #radio-ids-ver{font-size:12px;line-height:1.45}
-  .ids-cell #radio-ids-state{flex:0 0 100%;margin-left:-25px;font-size:12px}
-  .ids-cell #radio-ids-state:empty{display:none}
+  .ids-cell .ids-main{margin-left:-57px;font-size:12px;line-height:1.45}
+  .ids-cell #radio-ids-state{margin-left:-4px;display:inline}
+  /* 手机版固件行：内容左移腾出按钮位置，按钮与内容同处一行并垂直居中 */
+  .fw-cell{gap:6px}
+  .fw-cell .fw-main{margin-left:-25px}
+  .fw-cell .fw-main.fw-main-big{margin-left:-37px}
+  #radio-screen-ver{margin-left:-32px}
+  #radio-screen-ver .fw-verpart{margin-left:0}
+  #radio-fw-ver{margin-left:12px}
 }
 @media (min-width:861px){
   #view-radio .r-mobile{display:none}
@@ -837,6 +858,8 @@ input.num:focus{outline:none;border-color:var(--accent)}
 .lh-slot{grid-column:7;width:29px;font-family:var(--mono);font-size:11.5px;color:var(--faint);white-space:nowrap;text-align:center}
 .lh-mode-pc{grid-column:8;width:100%;font-family:var(--mono);font-size:11.5px;color:var(--faint);white-space:nowrap;text-align:center}
 .lh-meta{font-family:var(--mono);font-size:12px;color:var(--faint);white-space:nowrap;text-align:right}
+.lh-lbl-pc{display:inline}
+.lh-lbl-m{display:none}
 .lh-dur{grid-column:9;width:100%;font-family:var(--mono);font-size:12.5px;font-weight:700;color:var(--text);white-space:nowrap;text-align:center}
 .lh-time{grid-column:10;width:100%;font-family:var(--mono);font-size:12px;color:var(--faint);text-align:right;display:flex;align-items:center;justify-content:flex-end}
 .lh-geo{background:none;border:0;padding:0;margin-left:3px;color:var(--accent);cursor:pointer;line-height:1;opacity:.9;display:inline-flex;align-items:center}
@@ -879,42 +902,87 @@ input.num:focus{outline:none;border-color:var(--accent)}
 .live-slots{display:grid ;grid-template-columns:repeat(auto-fit,minmax(300px,1fr)) ;gap:14px ;width:100% }
 
 /* ===== 最近通联 PC 覆盖 ===== */
+/* 电脑版（≥861px）通联记录：国旗后所有列统一间距平铺，整行用弹性分栏把右边空间填满；
+   呼号列按最长 7 位呼号实测（WW7WW：22px/0.02em=107px，21px/0.01em=102px，20px=96px）定最小宽度，不再留出大片空白 */
 .lh-list{display:flex ;flex-direction:column ;height:70vh ;overflow-y:auto ;overflow-x:hidden ;
   background:var(--list-bg) ;border:1px solid var(--border) ;border-radius:12px }
 .lh-card{padding:12px }
-.lh-item{display:grid ;grid-template-columns:auto 82px 56px minmax(0,1fr) 144px 78px repeat(5,minmax(0,1fr)) ;
-  align-items:center ;gap:6px ;padding:10px 14px ;min-width:0 ;
+/* 宽屏：flag 45 + 16 → call 按最长 7 位实测 112（内容 107.2）→ id 70 → dir 36
+   其余 8 列中 addr 外的 7 列定宽（tg 86/slot 46/mode 58/loss 92/ber 92/dur 86/time 86），addr 单独 1fr 吃掉全部余宽：
+   所有后续列位置与宽度在任一屏宽下都固定，不再随容器宽度按比例漂移 */
+.lh-item{display:grid ;grid-template-columns:auto 112px 70px 36px minmax(0,1fr) 86px 46px 58px 92px 92px 86px 86px ;
+  align-items:center ;column-gap:16px ;row-gap:0 ;padding:10px 14px 10px 16px ;min-width:0 ;
   border-bottom:1px solid var(--border) ;transition:background .14s ;position:relative }
 .lh-item::before{content:'' ;position:absolute ;left:0 ;top:8px ;bottom:8px ;width:3px ;border-radius:0 3px 3px 0 ;
   background:var(--green) ;opacity:.85 }
 .lh-item.tx::before{background:var(--amber) }
 .lh-flag{grid-column:1 ;width:45px ;height:30px ;border-radius:4px ;overflow:hidden ;
-  display:flex ;align-items:center ;justify-content:center ;margin-right:6px ;background:transparent }
+  display:flex ;align-items:center ;justify-content:center ;margin-right:0 ;background:transparent }
 .lh-flag svg{width:100% ;height:100% }
 .lh-flag .flag-emoji{font-size:30px ;line-height:1 ;width:100% ;height:100% ;
   display:flex ;align-items:center ;justify-content:center ;
   font-family:'Segoe UI Emoji','Apple Color Emoji','Noto Color Emoji',sans-serif }
-.lh-call{grid-column:2 ;width:100% ;white-space:nowrap ;font-size:22px ;font-weight:800 ;color:var(--text) ;letter-spacing:.02em ;text-align:center ;margin-left:10px }
-.lh-id{grid-column:3 ;width:100% ;font-family:var(--mono) ;font-size:18px ;font-weight:600 ;color:var(--muted) ;white-space:nowrap ;text-align:center ;margin-left:32px }
-.lh-dir{grid-column:4 ;font-size:13px ;font-weight:800 ;padding:0 4px ;border-radius:4px ;letter-spacing:.04em ;line-height:1.2 ;justify-self:center ;margin-left:50px }
-.lh-addr{grid-column:5 ;width:126px ;min-width:126px ;max-width:126px ;margin-left:5px ;overflow:hidden ;white-space:nowrap ;position:relative ;text-align:center }
-.lh-tg{grid-column:6 ;width:78px ;margin-left:-10px ;color:var(--violet) ;font-weight:600 ;font-size:17px ;white-space:nowrap ;text-align:center }
-.lh-slot{grid-column:7 ;width:29px ;font-family:var(--mono) ;font-size:17px ;color:var(--faint) ;white-space:nowrap ;text-align:center ;margin-left:80px }
-.lh-mode-pc{grid-column:8 ;width:100% ;font-family:var(--mono) ;font-size:17px ;color:var(--faint) ;white-space:nowrap ;text-align:center ;margin-left:-128px }
+.lh-call{grid-column:2 ;width:100% ;white-space:nowrap ;font-size:22px ;font-weight:800 ;color:var(--text) ;letter-spacing:.02em ;text-align:center }
+.lh-id{grid-column:3 ;width:100% ;font-family:var(--mono) ;font-size:18px ;font-weight:600 ;color:var(--muted) ;white-space:nowrap ;text-align:center }
+.lh-dir{grid-column:4 ;font-size:13px ;font-weight:800 ;padding:0 4px ;border-radius:4px ;letter-spacing:.04em ;line-height:1.2 ;justify-self:center }
+.lh-addr{grid-column:5 ;width:100% ;min-width:0 ;overflow:hidden ;white-space:nowrap ;position:relative ;text-align:center ;font-size:16px }
+.lh-tg{grid-column:6 ;width:100% ;color:var(--violet) ;font-weight:600 ;font-size:17px ;white-space:nowrap ;text-align:center }
+.lh-slot{grid-column:7 ;width:100% ;font-family:var(--mono) ;font-size:17px ;color:var(--faint) ;white-space:nowrap ;text-align:center }
+.lh-mode-pc{grid-column:8 ;width:100% ;font-family:var(--mono) ;font-size:17px ;color:var(--faint) ;white-space:nowrap ;text-align:center }
 .lh-mode-badge{display:none }
-.lh-ber{display:inline ;grid-column:9 ;width:100% ;font-family:var(--mono) ;font-size:15px ;color:var(--muted) ;white-space:nowrap ;text-align:center ;margin-left:-105px }
+.lh-loss{display:inline ;grid-column:9 ;width:100% ;font-family:var(--mono) ;font-size:15px ;color:var(--muted) ;white-space:nowrap ;text-align:center }
+.lh-loss-v{margin-left:3px ;color:var(--amber) ;font-weight:700 }
+.lh-loss-v.bad{color:var(--red) !important}
+.lh-ber{display:inline ;grid-column:10 ;width:100% ;font-family:var(--mono) ;font-size:15px ;color:var(--muted) ;white-space:nowrap ;text-align:center }
 .lh-ber-v{margin-left:3px ;color:var(--cyan) ;font-weight:700 }
 .lh-ber-v.bad,.sm span.bad{color:var(--red) !important}
 .lh-rssi{display:none }
-.lh-dur{grid-column:10 ;width:100% ;font-family:var(--mono) ;font-size:17px ;font-weight:700 ;color:var(--text) ;white-space:nowrap ;text-align:center ;margin-left:-123px }
-.lh-time{grid-column:11 ;width:100% ;font-family:var(--mono) ;font-size:17px ;color:var(--faint) ;text-align:right ;margin-left:-188px ;display:flex ;align-items:center ;justify-content:flex-end }
-.lh-time .lh-geo-slot{margin-right:-60px ;transform:translateX(10px) }
-/* 固定所有列在第 1 行：dur(col9) 在 DOM 中先于 addr(col5)，auto-placement 会把后续列挤到第 2 行 */
-.lh-flag,.lh-call,.lh-id,.lh-dir,.lh-addr,.lh-tg,.lh-slot,.lh-mode-pc,.lh-ber,.lh-dur,.lh-time{grid-row:1 }
+.lh-dur{grid-column:11 ;width:100% ;font-family:var(--mono) ;font-size:17px ;font-weight:700 ;color:var(--text) ;white-space:nowrap ;text-align:center }
+.lh-time{grid-column:12 ;width:100% ;font-family:var(--mono) ;font-size:17px ;color:var(--faint) ;text-align:right ;display:flex ;align-items:center ;justify-content:flex-end }
+.lh-time .lh-geo-slot{margin-right:-10px }
+/* 固定所有列在第 1 行：dur(col11) 在 DOM 中先于 addr(col5)，auto-placement 会把后续列挤到第 2 行 */
+.lh-flag,.lh-call,.lh-id,.lh-dir,.lh-addr,.lh-tg,.lh-slot,.lh-mode-pc,.lh-loss,.lh-ber,.lh-dur,.lh-time{grid-row:1 }
 
-/* 较窄的电脑窗口：收紧间距 */
-@media (min-width:861px) and (max-width:1180px){
-  .lh-item{gap:5px;padding:9px 12px}
+/* 较窄的电脑窗口：呼号列按该档字号实测定宽（内容略小于列宽），固定列收窄、间距收紧；余宽由弹性列填满，右缘始终贴齐 */
+@media (min-width:861px) and (max-width:1339px){
+  .lh-item{grid-template-columns:auto 104px 68px 36px minmax(0,1fr) 82px 44px 56px 88px 88px 80px 80px ;column-gap:13px}
+  .lh-addr{font-size:15px}
+  .lh-call{font-size:21px;letter-spacing:.01em}
+}
+@media (min-width:861px) and (max-width:1259px){
+  .lh-item{grid-template-columns:auto 99px 64px 36px minmax(0,1fr) 76px 42px 52px 80px 80px 72px 74px ;column-gap:11px}
+  .lh-call{font-size:20px;letter-spacing:0}
+}
+@media (min-width:861px) and (max-width:1119px){
+  .lh-item{grid-template-columns:auto 99px 60px 34px minmax(0,1fr) 70px 40px 48px 74px 74px 66px 68px ;column-gap:9px;padding:9px 12px 9px 14px}
+  .lh-addr{font-size:14px}
+  .lh-call{font-size:20px;letter-spacing:0}
+  .lh-id{font-size:16px}
+  .lh-tg{font-size:16px}
+  .lh-slot,.lh-mode-pc{font-size:15.5px}
+  .lh-loss,.lh-ber{font-size:14px}
+  .lh-dur,.lh-time{font-size:15.5px}
+}
+@media (min-width:861px) and (max-width:1039px){
+  .lh-item{grid-template-columns:auto 93px 56px 30px minmax(0,1fr) 62px 36px 42px 66px 66px 60px 60px ;column-gap:7px;padding:9px 10px 9px 12px}
+  .lh-addr{font-size:13px}
+  .lh-call{font-size:19px;letter-spacing:0}
+  .lh-id{font-size:15px}
+  .lh-tg{font-size:15px}
+  .lh-dir{font-size:12px;padding:0 2px}
+  .lh-slot,.lh-mode-pc{font-size:14px}
+  .lh-loss,.lh-ber{font-size:13px}
+  .lh-dur,.lh-time{font-size:14px}
+}
+@media (min-width:861px) and (max-width:959px){
+  .lh-item{grid-template-columns:auto 89px 52px 28px minmax(0,1fr) 58px 34px 40px 62px 62px 56px 56px ;column-gap:6px;padding:9px 8px 9px 10px}
+  .lh-call{font-size:18px;letter-spacing:0}
+  .lh-id{font-size:14px}
+  .lh-tg{font-size:14px}
+  .lh-dir{font-size:11px;padding:0 2px}
+  .lh-slot,.lh-mode-pc{font-size:13px}
+  .lh-loss,.lh-ber{font-size:12.5px}
+  .lh-dur,.lh-time{font-size:13.5px}
 }
 
 } /* ===== 结束 PC 专属覆盖 ===== */
@@ -998,7 +1066,7 @@ th{font-size:12px}
 .lh-mode-pc{grid-column:8;width:100%;font-family:var(--mono);font-size:11.5px;color:var(--faint);white-space:nowrap;text-align:center}
 .lh-mode-badge{display:none}
 .lh-meta{font-family:var(--mono);font-size:12px;color:var(--faint);white-space:nowrap;text-align:right}
-.lh-ber,.lh-rssi{display:none}
+.lh-ber,.lh-loss,.lh-rssi{display:none}
 .lh-dur{grid-column:9;width:100%;font-family:var(--mono);font-size:12.5px;font-weight:700;color:var(--text);white-space:nowrap;text-align:center}
 .lh-time{grid-column:10;width:100%;font-family:var(--mono);font-size:12px;color:var(--faint);text-align:right;display:flex;align-items:center;justify-content:flex-end}
 .lh-geo{background:none;border:0;padding:0;margin-left:3px;color:var(--accent);cursor:pointer;line-height:1;opacity:.9;display:inline-flex;align-items:center}
@@ -1064,12 +1132,12 @@ th{font-size:12px}
   .lh-card{padding:6px }
   .lh-list{height:auto ;max-height:none ;overflow:visible ;background:transparent ;border:0 ;border-radius:0 ;gap:8px ;padding:0 }
   .lh-item{
-    display:grid ;grid-template-columns:40px 1fr ;grid-template-rows:auto auto ;
+    display:grid ;grid-template-columns:40px minmax(0,1fr) ;grid-template-rows:auto auto ;
     gap:3px 10px ;padding:10px 12px ;position:relative ;
     border:1px solid var(--border) ;border-radius:12px ;
     background:linear-gradient(180deg,var(--item-a),var(--card)) }
   .lh-item::before{display:none }
-  .lh-call,.lh-id,.lh-dir,.lh-addr,.lh-tg,.lh-slot,.lh-mode-pc,.lh-dur,.lh-time{
+  .lh-call,.lh-id,.lh-dir,.lh-addr,.lh-tg,.lh-slot,.lh-mode-pc,.lh-loss,.lh-ber,.lh-dur,.lh-time{
     grid-column:auto ;grid-row:auto ;margin-left:0 ;padding-left:0 ;padding-right:0 ;
     width:auto ;min-width:0 ;max-width:none }
   .lh-flag{grid-column:1 ;grid-row:1 ;width:36px ;height:24px ;align-self:center ;justify-self:center !important ;
@@ -1087,7 +1155,7 @@ th{font-size:12px}
     margin:0 auto ;transform:none }
   /* .lh-main 让 .lh-top/.lh-sub 子元素平铺进 grid */
   .lh-main{display:contents }
-  /* 第一行 flex：呼号(弹性撑满) | ID | BER(固定宽) | RX | 时长 —— 右侧固定 */
+  /* 第一行 flex：呼号(弹性撑满) | ID | 丢(网络丢失) | 误(误码率) | RX | 时长 —— 右侧固定 */
   .lh-top{grid-column:2 ;grid-row:1 ;
     display:flex !important ;flex-direction:row !important ;flex-wrap:nowrap !important ;
     gap:4px !important ;align-items:center !important ;min-width:0 !important ;
@@ -1103,14 +1171,30 @@ th{font-size:12px}
     transform:translateX(-5px) }
   /* ID 紧跟呼号，随呼号长短一起移动；右侧指标用 auto 外边距顶到最右 */
   .lh-top .lh-id{flex:none !important ;flex-shrink:0 !important ;font-size:11px ;font-weight:700 ;transform:translateX(-2px) }
-  /* BER：呼号不再拉伸，用 auto 外边距把 BER/RX/时长顶到右侧 */
-  .lh-top .lh-ber{
+  /* 网络丢失：手机版在误码率左侧，只显示「丢+比例」(无 %)，用 auto 外边距把整组指标顶到右侧 */
+  .lh-top .lh-loss{
     flex:none !important ;flex-shrink:0 !important ;min-width:0 !important ;
     margin-left:auto !important ;
     display:inline-flex !important ;align-items:baseline !important ;
     font-size:10px ;font-family:var(--mono) ;color:var(--faint) ;
     white-space:nowrap ;letter-spacing:0 ;transform:translateX(-2px) }
+  .lh-top .lh-loss .lh-loss-v{font-size:10px ;font-weight:700 ;letter-spacing:0 ;margin-left:0 }
+  .lh-loss-pad{display:none }
+  .lh-top .lh-loss .lh-loss-num{display:inline-block ;width:auto ;text-align:right }
+  /* BER：手机版只显示「误+比例」(无 %)，紧跟网络丢失之后 */
+  .lh-top .lh-ber{
+    flex:none !important ;flex-shrink:0 !important ;min-width:0 !important ;
+    margin-left:-4px !important ;
+    display:inline-flex !important ;align-items:baseline !important ;
+    font-size:10px ;font-family:var(--mono) ;color:var(--faint) ;
+    white-space:nowrap ;letter-spacing:0 ;transform:translateX(-2px) }
   .lh-top .lh-ber .lh-ber-v{font-size:10px ;font-weight:700 ;letter-spacing:0 ;margin-left:0 }
+  /* 手机版标签改为单字：电脑版全称隐藏，单字显示 */
+  .lh-lbl-pc{display:inline }
+  .lh-lbl-m{display:none }
+  .lh-top .lh-loss .lh-lbl-pc,.lh-top .lh-loss .lh-lbl-m,
+  .lh-top .lh-ber .lh-lbl-pc,.lh-top .lh-ber .lh-lbl-m{display:none }
+  .lh-top .lh-loss .lh-lbl-m,.lh-top .lh-ber .lh-lbl-m{display:inline }
   /* RX：恢复圆角 */
   .lh-top .lh-dir{
     flex:none !important ;flex-shrink:0 !important ;font-size:11px ;font-weight:700 ;padding:0 2px ;border-radius:3px ;
@@ -1239,6 +1323,10 @@ th{font-size:12px}
   #view-basic .field-i2cport{grid-column:auto/span 5}
   #view-basic .field-udpaddr{grid-column:auto/span 3}
   #view-basic .field-udpport{grid-column:auto/span 2}
+  #view-basic .field-screentype{grid-column:1/span 3}  /* 第5行：屏幕类型 span 3 */
+  #view-basic .field-screenport{grid-column:auto/span 3}/* 第5行：屏幕端口 span 3 */
+  #view-basic .field-screenaddr{grid-column:1/span 6}   /* I2C 地址单独一行 */
+  #view-basic #screenaddr-box{width:calc(100% - 220px)}/* 手机版地址框再缩短 120px */
   /* I2C 端口：选择框缩短 80px 并右移 40px，标题右移 40px */
   #view-basic .field-i2cport .port-combobox{width:calc(100% - 80px);margin-left:40px}
   #view-basic .field-i2cport .port-combobox .inp{width:100%}
@@ -1329,6 +1417,8 @@ th{font-size:12px}
   #basic-rxfreq,#basic-txfreq{width:200px}
   #basic-protocol{width:130px}
   #basic-uartspeed{width:150px}
+  #basic-screentype{width:170px}
+  #screenaddr-box{width:100px}
   #modemaddr-box{width:100px}
   #basic-latitude,#basic-longitude{width:140px}
   #view-basic .field-gpsttl{grid-column:1/-1;max-width:280px}
@@ -1514,24 +1604,24 @@ th{font-size:12px}
 #toast.err{border-color:var(--red);background:var(--toast-err-bg)}
 
 /* ===== 确认弹窗 / API Key 弹窗 ===== */
-#uiModal,#tgKeyModal,#xlxModal,#otaModal,#fwModal,#screenModal,#duplexModal{position:fixed;inset:0;z-index:120;display:none;align-items:center;justify-content:center;padding:20px;
+#uiModal,#tgKeyModal,#xlxModal,#fwModal,#screenModal,#duplexModal{position:fixed;inset:0;z-index:120;display:none;align-items:center;justify-content:center;padding:20px;
   background:var(--modal-mask);backdrop-filter:blur(3px)}
-#uiModal.show,#tgKeyModal.show,#xlxModal.show,#otaModal.show,#fwModal.show,#screenModal.show,#duplexModal.show{display:flex}
-#uiModal .um-box,#tgKeyModal .um-box,#xlxModal .um-box,#otaModal .um-box,#fwModal .um-box,#screenModal .um-box,#duplexModal .um-box{width:min(470px,100%);max-height:82vh;display:flex;flex-direction:column;
+#uiModal.show,#tgKeyModal.show,#xlxModal.show,#fwModal.show,#screenModal.show,#duplexModal.show{display:flex}
+#uiModal .um-box,#tgKeyModal .um-box,#xlxModal .um-box,#fwModal .um-box,#screenModal .um-box,#duplexModal .um-box{width:min(470px,100%);max-height:82vh;display:flex;flex-direction:column;
   background:var(--bg);border:1px solid var(--border2);border-radius:var(--radius);
   box-shadow:var(--shadow-xl);overflow:hidden;animation:umIn .16s ease}
 #xlxModal .um-box{width:min(860px,100%)}
-#otaModal .um-box,#fwModal .um-box,#screenModal .um-box,#duplexModal .um-box{width:min(560px,100%)}
+#fwModal .um-box,#screenModal .um-box,#duplexModal .um-box{width:min(560px,100%)}
 @keyframes umIn{from{opacity:0;transform:translateY(6px) scale(.99)}to{opacity:1;transform:none}}
-#uiModal .um-head,#tgKeyModal .um-head,#xlxModal .um-head,#otaModal .um-head,#fwModal .um-head,#screenModal .um-head,#duplexModal .um-head{padding:14px 18px;border-bottom:1px solid var(--border);font-weight:700;font-size:16px;color:var(--text)}
-#uiModal .um-body,#tgKeyModal .um-body,#xlxModal .um-body,#otaModal .um-body,#fwModal .um-body,#screenModal .um-body,#duplexModal .um-body{padding:16px 18px;color:var(--muted);font-size:14.5px;line-height:1.7;white-space:pre-wrap;overflow-y:auto;word-break:break-word}
+#uiModal .um-head,#tgKeyModal .um-head,#xlxModal .um-head,#fwModal .um-head,#screenModal .um-head,#duplexModal .um-head{padding:14px 18px;border-bottom:1px solid var(--border);font-weight:700;font-size:16px;color:var(--text)}
+#uiModal .um-body,#tgKeyModal .um-body,#xlxModal .um-body,#fwModal .um-body,#screenModal .um-body,#duplexModal .um-body{padding:16px 18px;color:var(--muted);font-size:14.5px;line-height:1.7;white-space:pre-wrap;overflow-y:auto;word-break:break-word}
 /* 更新说明：手机版左移后的缩进 10px，电脑版 20px；内容灰色显示，长行与首字对齐 */
-#ota-m-msg,#fw-info{font-size:13px;padding-left:10px}
-@media (min-width:861px){#ota-m-msg,#fw-info{font-size:13.5px;padding-left:20px}}
+#fw-info{font-size:13px;padding-left:10px}
+@media (min-width:861px){#fw-info{font-size:13.5px;padding-left:20px}}
 .ota-note{display:flex;gap:6px;margin-top:3px}
 .ota-no{flex:none;color:var(--faint);font-family:var(--mono)}
 .ota-tx{flex:1;min-width:0;color:var(--faint)}
-#uiModal .um-foot,#tgKeyModal .um-foot,#xlxModal .um-foot,#otaModal .um-foot,#fwModal .um-foot,#screenModal .um-foot,#duplexModal .um-foot{display:flex;justify-content:flex-end;gap:10px;padding:12px 18px;border-top:1px solid var(--border);background:var(--bg2)}
+#uiModal .um-foot,#tgKeyModal .um-foot,#xlxModal .um-foot,#fwModal .um-foot,#screenModal .um-foot,#duplexModal .um-foot{display:flex;justify-content:flex-end;gap:10px;padding:12px 18px;border-top:1px solid var(--border);background:var(--bg2)}
 /* 确认框要盖在更新弹窗之上，否则从更新弹窗点安装时看不到确认提示 */
 #uiModal{z-index:200}
 /* 网络配置弹窗：沿用统一弹窗外观，但内容是表单，不套用预换行样式 */
@@ -2216,14 +2306,35 @@ html[data-theme="dark"]{color-scheme:dark}
     <div class="card" style="margin-bottom:14px">
       <h2 class="basic-sec-title">显示设置 <small>(Display)</small></h2>
       <div class="grid" style="grid-template-columns:repeat(auto-fit,minmax(180px,1fr))">
-        <div class="field"><label>屏幕类型</label>
-          <input class="inp" type="text" value="Nextion" readonly>
+        <div class="field field-screentype" data-brow="5"><label>屏幕类型</label>
+          <select id="basic-screentype" class="inp">
+            <option value="None">无</option>
+            <option value="Nextion">Nextion</option>
+            <option value="HD44780">HD44780</option>
+            <option value="OLED Type3">OLED Type3</option>
+            <option value="OLED Type6">OLED Type6</option>
+          </select>
         </div>
-        <div class="field"><label>屏幕端口</label>
-          <input class="inp" type="text" value="/dev/ttyNextionDriver" readonly>
+        <div class="field field-screenport" data-brow="5"><label style="display:flex;justify-content:space-between;align-items:center"><span id="screen-port-label-text">屏幕端口</span> <button type="button" class="port-del-btn" id="screen-del-btn" style="display:none" title="删除该自定义端口">删除</button></label>
+          <div class="port-combobox" id="screen-port-box">
+            <input id="basic-screenport" class="inp" type="text" placeholder="未检出" autocomplete="off">
+            <button type="button" class="port-arrow" data-for="basic-screenport">▾</button>
+            <div class="port-dropdown" id="basic-screenport-dropdown"></div>
+          </div>
+          <div class="port-combobox" id="screen-bus-box" style="display:none">
+            <input id="basic-i2cbus" class="inp" type="text" placeholder="未选择" autocomplete="off">
+            <button type="button" class="port-arrow" data-for="basic-i2cbus">▾</button>
+            <div class="port-dropdown" id="basic-i2cbus-dropdown"></div>
+          </div>
+        </div>
+        <div class="field field-screenaddr" data-brow="6"><label>I2C 地址</label>
+          <div class="port-combobox" id="screenaddr-box">
+            <input id="basic-screenaddr" class="inp" type="text" placeholder="0x3C" autocomplete="off" maxlength="4">
+            <button type="button" class="port-arrow" data-for="basic-screenaddr">▾</button>
+            <div class="port-dropdown" id="basic-screenaddr-dropdown"></div>
+          </div>
         </div>
       </div>
-      <p class="hint" style="margin:10px 0 0">串口屏经 NextionDriver 的虚拟串口驱动，屏幕接在双工板 UART2 透传口上。V1.00 起只支持串口屏，类型与端口固定，不再提供修改。</p>
     </div>
     <div style="margin-top:14px"><button class="btn primary" id="basic-save">保存</button></div>
   </section>
@@ -2535,21 +2646,6 @@ html[data-theme="dark"]{color-scheme:dark}
     </div>
   </div>
 </div>
-<div id="otaModal">
-  <div class="um-box">
-    <div class="um-head">仪表盘更新</div>
-    <div class="um-body" style="white-space:normal">
-      <p style="margin:0 0 12px">只更新网页界面和 API，不重启设备。安装前会校验 sha256，并自动保留上一版本用于回滚。</p>
-      <div id="ota-m-msg" style="color:var(--muted);line-height:1.6;min-height:20px;white-space:pre-line"></div>
-    </div>
-    <div class="um-foot" style="flex-wrap:wrap">
-      <button class="btn" id="ota-m-check" type="button">检查更新</button>
-      <button class="btn primary" id="ota-m-install" type="button" disabled>安装更新</button>
-      <button class="btn" id="ota-m-rollback" type="button" disabled>回滚上一版本</button>
-      <button class="btn" id="ota-m-close" type="button">关闭</button>
-    </div>
-  </div>
-</div>
 <div id="fwModal">
   <div class="um-box">
     <div class="um-head">整机固件更新</div>
@@ -2568,17 +2664,45 @@ html[data-theme="dark"]{color-scheme:dark}
 
 <div id="screenModal">
   <div class="um-box">
-    <div class="um-head">串口屏固件刷写</div>
+    <div class="um-head">串口屏固件更新</div>
     <div class="um-body" style="white-space:normal">
-      <p style="margin:0 0 12px">选择淘晶弛工程量产文件（.tft）写入串口屏。刷写期间设备与屏幕的通信中断，通话服务暂停，结束后自动恢复。</p>
-      <div id="screen-info" style="color:var(--muted);line-height:1.7;white-space:pre-line">当前屏幕固件：读取中…</div>
+      <div style="display:flex;align-items:center;gap:8px;margin-bottom:10px">
+        <span style="color:var(--muted)">当前屏幕：</span>
+        <span id="screen-model-name" style="color:var(--accent);font-weight:500">读取中…</span>
+      </div>
+      <div style="display:flex;align-items:center;gap:8px;margin-bottom:4px;flex-wrap:wrap">
+        <label for="screen-sbaud" style="color:var(--muted);white-space:nowrap">屏幕固件波特率</label>
+        <select id="screen-sbaud" class="inp" style="width:auto;min-width:110px">
+          <option value="9600">9600</option>
+          <option value="19200">19200</option>
+          <option value="38400">38400</option>
+          <option value="57600">57600</option>
+          <option value="115200" selected>115200</option>
+          <option value="230400">230400</option>
+          <option value="460800">460800</option>
+          <option value="512000">512000</option>
+          <option value="921600">921600</option>
+        </select>
+        <button class="btn" id="screen-sbaud-set" type="button" title="把选中的波特率设为屏幕默认波特率">确认</button>
+        <button class="btn" id="screen-probe-baud" type="button" title="自动探测屏幕当前实际运行的波特率">自动探测</button>
+      </div>
+      <div style="display:flex;align-items:center;gap:8px;margin-bottom:4px;flex-wrap:wrap">
+        <label for="screen-xbaud" style="color:var(--muted);white-space:nowrap">刷写速率</label>
+        <select id="screen-xbaud" class="inp" style="width:auto;min-width:110px">
+          <option value="512000" selected>512000</option>
+          <option value="921600">921600</option>
+        </select>
+        <span style="color:var(--muted);font-size:12px">传数据用的速率，不影响刷完后屏幕自身跑的波特率</span>
+      </div>
+      <div style="color:var(--muted);font-size:12px;margin-bottom:4px">选择 .tft 工程量产文件。更新期间通话服务暂停，结束后自动恢复。</div>
+      <div id="screen-info" style="color:var(--muted);line-height:1.7;white-space:pre-line;margin:8px 0;min-height:24px"></div>
       <input type="file" id="screen-file" accept=".tft,.TFT" style="display:none">
       <div id="screen-bar" style="display:none;height:6px;background:var(--border);border-radius:4px;margin:10px 0;overflow:hidden"><i style="display:block;height:100%;width:0%;background:var(--accent);transition:width .3s"></i></div>
     </div>
     <div class="um-foot" style="flex-wrap:wrap">
       <button class="btn" id="screen-online" type="button" disabled title="在线固件功能待启用">在线固件</button>
       <button class="btn" id="screen-pick" type="button">选择 .tft 文件</button>
-      <button class="btn primary" id="screen-action" type="button" disabled>开始刷写</button>
+      <button class="btn primary" id="screen-action" type="button" disabled>开始更新</button>
       <button class="btn" id="screen-close" type="button">关闭</button>
     </div>
   </div>
@@ -2586,16 +2710,16 @@ html[data-theme="dark"]{color-scheme:dark}
 
 <div id="duplexModal">
   <div class="um-box">
-    <div class="um-head">双工板固件刷写</div>
+    <div class="um-head">双工板固件更新</div>
     <div class="um-body" style="white-space:normal">
-      <p style="margin:0 0 12px">通过 STM32 串口 ISP 重写双工板固件（.bin）。刷写期间通话服务暂停，结束后设备自动复位并恢复服务。</p>
+      <p style="margin:0 0 12px">通过 STM32 串口 ISP 重写双工板固件（.bin）。更新期间通话服务暂停，结束后设备自动复位并恢复服务。</p>
       <div id="duplex-info" style="color:var(--muted);line-height:1.7;white-space:pre-line">当前固件：读取中…</div>
       <input type="file" id="duplex-file" accept=".bin,.BIN" style="display:none">
       <div id="duplex-bar" style="display:none;height:6px;background:var(--border);border-radius:4px;margin:10px 0;overflow:hidden"><i style="display:block;height:100%;width:0%;background:var(--accent);transition:width .3s"></i></div>
     </div>
     <div class="um-foot" style="flex-wrap:wrap">
       <button class="btn" id="duplex-pick" type="button">选择 .bin 文件</button>
-      <button class="btn primary" id="duplex-action" type="button" disabled>开始刷写</button>
+      <button class="btn primary" id="duplex-action" type="button" disabled>开始更新</button>
       <button class="btn" id="duplex-close" type="button">关闭</button>
     </div>
   </div>
@@ -2674,7 +2798,7 @@ URL=https://github.com/g4klx/MMDVMHost
 [Log]
 DisplayLevel=1
 FileLevel=1
-FilePath=/var/log/mmdvm
+FilePath=/root/log/mmdvm
 FileRoot=MMDVM
 FileRotate=1
 
@@ -2737,7 +2861,7 @@ Debug=0
 [Log]
 DisplayLevel=1
 FileLevel=1
-FilePath=/var/log/mmdvm
+FilePath=/root/log/mmdvm
 FileRoot=DMRGateway
 FileRotate=1
 
@@ -2779,14 +2903,14 @@ Port=7643` },
     diskTotal:86.4, diskUsed:6.7, diskAvail:72.1, diskPct:8, diskDevTotal:121, diskDevUnit:"MB"
   },
   lastheard: [
-    { time:"13:52:03", mode:"DMR", callsign:"N0CALL", id:"1234567", slot:1, addr:"四川 · 成都", target:"TG 46001", dur:"4.2", dir:"RX", rssi:"-86 dBm", ber:"0.0%" },
-    { time:"13:49:18", mode:"DMR", callsign:"BH9AAA", id:"4601180", slot:2, addr:"陕西 · 西安", target:"TG 46002", dur:"3.1", dir:"TX", rssi:"-88 dBm", ber:"0.2%" },
-    { time:"13:45:44", mode:"DMR", callsign:"BI1ZZZ", id:"4601191", slot:1, addr:"北京", target:"TG 46001", dur:"7.5", dir:"RX", rssi:"-91 dBm", ber:"0.0%" },
-    { time:"13:41:02", mode:"DMR", callsign:"N0CALL", id:"1234567", slot:2, addr:"四川 · 成都", target:"TG 46001", dur:"2.8", dir:"RX", rssi:"-84 dBm", ber:"0.1%" },
-    { time:"13:36:29", mode:"DMR", callsign:"BG2WWW", id:"4601195", slot:1, addr:"天津", target:"TG 46003", dur:"5.4", dir:"RX", rssi:"-89 dBm", ber:"0.0%" },
-    { time:"13:30:11", mode:"DMR", callsign:"N0CALL", id:"1234567", slot:2, addr:"四川 · 成都", target:"TG 46001", dur:"9.0", dir:"TX", rssi:"-87 dBm", ber:"0.3%" },
-    { time:"13:24:37", mode:"DMR", callsign:"BH3KKK", id:"4601172", slot:1, addr:"河北 · 石家庄", target:"TG 46002", dur:"3.6", dir:"RX", rssi:"-90 dBm", ber:"0.0%" },
-    { time:"13:19:52", mode:"DMR", callsign:"BI4MMM", id:"4601188", slot:2, addr:"山东 · 青岛", target:"TG 46001", dur:"6.2", dir:"RX", rssi:"-85 dBm", ber:"0.0%" }
+    { time:"13:52:03", mode:"DMR", callsign:"N0CALL", id:"1234567", slot:1, addr:"四川 · 成都", target:"TG 46001", dur:"4.2", dir:"RX", rssi:"-86 dBm", ber:"0.0", loss:"0.0" },
+    { time:"13:49:18", mode:"DMR", callsign:"BH9AAA", id:"4601180", slot:2, addr:"陕西 · 西安", target:"TG 46002", dur:"3.1", dir:"TX", rssi:"-88 dBm", ber:"0.2", loss:"10.0" },
+    { time:"13:45:44", mode:"DMR", callsign:"BI1ZZZ", id:"4601191", slot:1, addr:"北京", target:"TG 46001", dur:"7.5", dir:"RX", rssi:"-91 dBm", ber:"0.0", loss:"0.0" },
+    { time:"13:41:02", mode:"DMR", callsign:"N0CALL", id:"1234567", slot:2, addr:"四川 · 成都", target:"TG 46001", dur:"2.8", dir:"RX", rssi:"-84 dBm", ber:"0.1", loss:"25.0" },
+    { time:"13:36:29", mode:"DMR", callsign:"BG2WWW", id:"4601195", slot:1, addr:"天津", target:"TG 46003", dur:"5.4", dir:"RX", rssi:"-89 dBm", ber:"0.0", loss:"0.0" },
+    { time:"13:30:11", mode:"DMR", callsign:"N0CALL", id:"1234567", slot:2, addr:"四川 · 成都", target:"TG 46001", dur:"9.0", dir:"TX", rssi:"-87 dBm", ber:"0.3", loss:"" },
+    { time:"13:24:37", mode:"DMR", callsign:"BH3KKK", id:"4601172", slot:1, addr:"河北 · 石家庄", target:"TG 46002", dur:"3.6", dir:"RX", rssi:"-90 dBm", ber:"0.0", loss:"0.0" },
+    { time:"13:19:52", mode:"DMR", callsign:"BI4MMM", id:"4601188", slot:2, addr:"山东 · 青岛", target:"TG 46001", dur:"6.2", dir:"RX", rssi:"-85 dBm", ber:"0.0", loss:"0.0" }
   ],
   live: {
     duplex: true, mode: "DMR",
@@ -3079,6 +3203,9 @@ function route(){
   if(view!=='qso') stopLiveTick();
   if(view!=='qso') stopIdleTick();
   if(view!=='qso'){ stopQsoTick(); qsoGen++; }   /* 丢弃切页前的在途响应 */
+  /* 离开通联页即停掉实时轮询：不在这个界面时不解析、不渲染通联信息，
+     记录仍由日志与后端持久化保存，回页时一次性补齐（见 renderQso） */
+  if(view!=='qso' && !qsoAwayAt) qsoAwayAt = Date.now();
   if(view!=='cal'){ stopCalMon(); if(calAuto.on || calAuto.starting) abortAutoCal('离开校准页'); }
   if(view==='tg') startTgTick(); else { stopTgTick(); tgGen++; }
   if(view!=='radio'){ stopLog(); stopFwPoll(); }
@@ -3787,10 +3914,15 @@ async function renderRadio(){
 
   const fRx = fmtFreq(m.rxFreq||0), fTx = fmtFreq(m.txFreq||0);
   const running = !!m.running;
+  /* 已停止时只显示一句精简原因，处置提示放进日志页，这里不再展开 */
+  const stopReason = running ? '' : esc(m.stopReason||'');
+  const runCell = running
+    ? '<span style="color:var(--green)">运行中</span>'
+    : `<span style="color:var(--red)">已停止</span>${stopReason?` · <span style="color:var(--amber)">${stopReason}</span>`:''}`;
   const netEl = $('#radio-nets');
   if(netEl) netEl.innerHTML = radioNetHtml(s.networks);
   const rows = [
-    ['运行状态', running?'<span style="color:var(--green)">运行中</span>':'<span style="color:var(--red)">已停止</span>'],
+    ['运行状态', runCell],
     ['呼号', esc(m.callsign||'—'), 'r-mobile'],
     ['DMR ID', esc(m.dmrId||'—'), 'r-mobile'],
     ['呼号 / DMR ID', `${esc(m.callsign||'—')} · ${esc(m.dmrId||'—')}`, 'r-pc'],
@@ -3799,17 +3931,13 @@ async function renderRadio(){
     ['RX / TX 频率', `${fRx} / ${fTx} <small style="color:var(--muted)">MHz</small>`, 'r-pc'],
     ['Host 版本', esc((m.version||'—').replace('MMDVMHost-',''))],
     ['DMR 网关版本', esc((m.gwVersion||'—').replace('DMRGateway-',''))],
-    ['热点板类型', (m.modemType ? esc(m.modemType) + (m.modemFirmware ? ' v' + esc(m.modemFirmware) : '') : '—')],
-    ['MMDVM 固件', `<span id="radio-fw-ver">读取中…</span><button class="btn sm" id="radio-fw-btn" type="button" style="margin-left:10px">更新</button><span id="radio-fw-state" style="margin-left:8px;font-size:13px"></span>`],
-    ['Dashboard 版本', `<span id="radio-ota-ver">${esc(dashVer())}</span><button class="btn sm" id="radio-ota-btn" type="button" style="margin-left:10px">更新</button><span id="radio-ota-state" style="margin-left:8px;font-size:13px"></span>`],
-    ['呼号库', `<span class="ids-cell"><span id="radio-ids-ver">读取中…</span><button class="btn sm" id="radio-ids-btn" type="button">更新</button><span id="radio-ids-state" style="font-size:12px"></span></span>`],
-    ['串口屏固件', `<span id="radio-screen-ver">读取中…</span><button class="btn sm" id="radio-screen-btn" type="button" style="margin-left:10px">刷写</button><span id="radio-screen-state" style="margin-left:8px;font-size:13px"></span>`],
-    ['双工板固件', `<span id="radio-duplex-ver">读取中…</span><button class="btn sm" id="radio-duplex-btn" type="button" style="margin-left:10px">刷写</button><span id="radio-duplex-state" style="margin-left:8px;font-size:13px"></span>`],
+    ['热点板类型', `<span class="fw-cell"><span class="fw-main fw-main-big">${m.modemType ? esc(m.modemType) + (m.modemFirmware ? ' v' + esc(m.modemFirmware) : '') : '—'}</span><button class="btn sm" id="radio-duplex-btn" type="button">更新</button></span>`],
+    /* 屏幕型号行只显示型号（版本），最近刷入的文件名在更新弹窗里显示 */
+    ['屏幕型号', `<span class="fw-cell"><span class="fw-main"><span id="radio-screen-ver">读取中…</span></span><button class="btn sm" id="radio-screen-btn" type="button">更新</button></span>`],
+    ['MMDVM 固件', `<span class="fw-cell"><span class="fw-main"><span id="radio-fw-ver">读取中…</span></span><button class="btn sm" id="radio-fw-btn" type="button">更新</button></span>`],
+    ['呼号库', `<span class="ids-cell"><span class="ids-main"><span id="radio-ids-ver">读取中…</span></span><button class="btn sm" id="radio-ids-btn" type="button">更新</button><span id="radio-ids-state" style="font-size:12px"></span></span>`],
   ];
   $('#radio-table').innerHTML = rows.map(([k,v,cls])=>`<tr${cls?` class="${cls}"`:''}><td>${k}</td><td class="mono">${v}</td></tr>`).join('');
-  const otaBtn = $('#radio-ota-btn');
-  if(otaBtn) otaBtn.addEventListener('click', openOtaModal);
-  radioCheckOta();
   /* 固件更新：行内“更新”按钮每次重建需重新绑定，弹窗内部按钮只绑定一次 */
   const fwBtn = $('#radio-fw-btn');
   if(fwBtn) fwBtn.addEventListener('click', openFwModal);
@@ -3823,48 +3951,6 @@ async function renderRadio(){
   radioIdsInit();
 }
 
-/* ---- 电台信息：仪表盘 OTA 状态与更新弹窗 ---- */
-let radioOtaCache = { t: 0, data: null };
-/* 版本比较：a 更新返回正数；'V0.668' vs 'v0.57' 这类不齐位数也可靠 */
-function verCmp(a, b){
-  const p = s => String(s||'').toLowerCase().replace(/^v/, '').split('.').map(n=>parseInt(n,10)||0);
-  const pa = p(a), pb = p(b);
-  for(let i=0; i<Math.max(pa.length, pb.length); i++){
-    const d = (pa[i]||0) - (pb[i]||0);
-    if(d) return d;
-  }
-  return 0;
-}
-async function radioCheckOta(){
-  if(!radioOtaCache.data || Date.now() - radioOtaCache.t > 10 * 60 * 1000){
-    try{
-      const j = await api('/api/ota?act=check');
-      radioOtaCache = { t: Date.now(), data: (j && j.ok) ? j : null };
-    }catch(e){ radioOtaCache = { t: Date.now(), data: null }; }
-  }
-  const st = $('#radio-ota-state'), b = $('#radio-ota-btn');
-  if(!st || !b) return;
-  const j = radioOtaCache.data;
-  const verEl = $('#radio-ota-ver');
-  /* 当前版本以页面内置 dashVer() 为准（离线也正确）；仅当 OTA 报告的版本不旧于内置值时才采用 */
-  if(verEl && j && j.current && verCmp(j.current, dashVer()) >= 0) verEl.textContent = j.current;
-  if(j && j.updateAvailable){
-    st.textContent = '有更新';
-    st.style.color = 'var(--amber)';
-    b.classList.add('primary');
-  }else if(j && j.crossSeries){
-    st.textContent = '需本地刷机';
-    st.style.color = 'var(--muted)';
-    b.classList.remove('primary');
-  }else if(j){
-    st.textContent = '已是最新';
-    st.style.color = 'var(--muted)';
-    b.classList.remove('primary');
-  }else{
-    st.textContent = '';
-    b.classList.remove('primary');
-  }
-}
 /* ---- 电台信息：呼号库版本显示与手动更新 ---- */
 let radioIdsPoll = null;
 function idsStamp(ts){
@@ -3918,12 +4004,6 @@ function radioIdsInit(){
   });
   radioIdsLoad();
 }
-function otaModalMsg(t, bad, notesHtml){
-  const el = $('#ota-m-msg');
-  if(!el) return;
-  el.innerHTML = esc(t || '') + (notesHtml || '');
-  el.style.color = bad ? 'var(--red)' : 'var(--text)';
-}
 /* 更新说明按条目拆分：编号与内容分列，内容换行时缩进到文字处，不与编号对齐 */
 function otaNotesHtml(notes){
   const raw = (notes || '').trim();
@@ -3931,90 +4011,6 @@ function otaNotesHtml(notes){
   return raw.split(/\r?\n|；|;/).map(s=>s.trim()).filter(Boolean)
     .map((s,i)=>'<div class="ota-note"><span class="ota-no">'+(i+1)+'.</span>'
       + '<span class="ota-tx">'+esc(s)+'</span></div>').join('');
-}
-function openOtaModal(){
-  const m = $('#otaModal');
-  if(!m) return;
-  otaModalMsg('正在检查更新…');
-  $('#ota-m-install').disabled = true;
-  m.classList.add('show');
-  api('/api/ota?act=info').then(oi=>{
-    $('#ota-m-rollback').disabled = !(oi && oi.hasBackup);
-  }).catch(()=>{});
-  api('/api/ota?act=check').then(j=>{
-    if(!j || !j.ok){ otaModalMsg((j && j.error) || '检查失败', true); return; }
-    radioOtaCache = { t: Date.now(), data: j };
-    if(j.updateAvailable){
-      otaModalMsg('发现新版本 ' + j.latest + '（当前 ' + j.current + '）', false, otaNotesHtml(j.notes));
-      $('#ota-m-install').disabled = false;
-    }else if(j.crossSeries){
-      otaModalMsg(j.notes || '仪表盘版本线不互通，请本地刷机升级');
-      $('#ota-m-install').disabled = true;
-    }else{
-      otaModalMsg('已是最新版本 ' + j.current);
-      $('#ota-m-install').disabled = true;
-    }
-  }).catch(e=>otaModalMsg('检查失败' + ((e && e.message) ? '：' + e.message : ''), true));
-}
-function bindOtaModal(){
-  const m = $('#otaModal');
-  if(!m) return;
-  $('#ota-m-close').addEventListener('click', ()=>m.classList.remove('show'));
-  m.addEventListener('click', e=>{ if(e.target === m) m.classList.remove('show'); });
-  $('#ota-m-check').addEventListener('click', async ()=>{
-    const b = $('#ota-m-check'), old = b.textContent;
-    b.disabled = true; b.textContent = '检查中…';
-    try{
-      const j = await api('/api/ota?act=check');
-      if(!j.ok){ otaModalMsg(j.error || '检查失败', true); $('#ota-m-install').disabled = true; }
-      else{
-        radioOtaCache = { t: Date.now(), data: j };
-        if(j.updateAvailable){
-          otaModalMsg('发现新版本 ' + j.latest + '（当前 ' + j.current + '）', false, otaNotesHtml(j.notes));
-          $('#ota-m-install').disabled = false;
-        }else if(j.crossSeries){
-          otaModalMsg(j.notes || '仪表盘版本线不互通，请本地刷机升级');
-          $('#ota-m-install').disabled = true;
-        }else{
-          otaModalMsg('已是最新版本 ' + j.current);
-          $('#ota-m-install').disabled = true;
-        }
-      }
-    }catch(e){ otaModalMsg('检查失败' + ((e && e.message) ? '：' + e.message : ''), true); }
-    b.disabled = false; b.textContent = old;
-  });
-  $('#ota-m-install').addEventListener('click', async ()=>{
-    if(!(await uiConfirm('确定安装仪表盘更新吗？安装过程中请勿关闭页面。', { title:'仪表盘更新', okText:'安装' }))) return;
-    const b = $('#ota-m-install'); b.disabled = true; b.textContent = '安装中…';
-    $('#ota-m-check').disabled = true;
-    otaModalMsg('正在安装，请勿关闭页面…');
-    let ok = false;
-    try{
-      const j = await apiFetch('/api/ota?act=install', { method:'POST' }, 12000);
-      if(j && j.ok){
-        ok = true;
-        otaModalMsg('已更新到 ' + (j.version || '新版本') + '，页面即将刷新…');
-        setTimeout(()=>location.reload(), 1200);
-      }else otaModalMsg((j && j.error) || '安装失败', true);
-    }catch(e){ otaModalMsg('安装失败：' + (e.message || e), true); }
-    finally{
-      if(!ok){ b.disabled = false; b.textContent = '安装更新'; $('#ota-m-check').disabled = false; }
-    }
-  });
-  $('#ota-m-rollback').addEventListener('click', async ()=>{
-    if(!(await uiConfirm('确定回滚到上一版本的仪表盘吗？', { title:'回滚仪表盘', okText:'回滚' }))) return;
-    const b = $('#ota-m-rollback'); b.disabled = true;
-    let ok = false;
-    try{
-      const j = await apiFetch('/api/ota?act=rollback', { method:'POST' }, 12000);
-      if(j && j.ok){
-        ok = true;
-        otaModalMsg('已回滚到 ' + (j.version || '上一版本') + '，页面即将刷新…');
-        setTimeout(()=>location.reload(), 1200);
-      }else otaModalMsg((j && j.error) || '回滚失败', true);
-    }catch(e){ otaModalMsg('回滚失败：' + (e.message || e), true); }
-    finally{ if(!ok) b.disabled = false; }
-  });
 }
 
 /* ---- 服务控制 ---- */
@@ -4040,7 +4036,10 @@ async function renderServices(){
 }
 
 /* ---- 基本信息 ---- */
-const UART_BASE = ['/dev/ttyUSB0','/dev/ttyAMA0'];
+/* 7628 只有三个 SoC 串口：ttyS0 给 4G 模块 AT 口，ttyS1 接调制解调器，
+   ttyS2 是串口屏透传口。射频来源的 UART 端口因此只在 ttyS1 / ttyS2 之间选，
+   默认 ttyS1。 */
+const UART_BASE = ['/dev/ttyS1','/dev/ttyS2'];
 /* 串口 / I2C 总线一律以自动探测为准，不再补预置值或历史自定义值 */
 let SERIAL_PORTS = [];
 function serialPorts(){
@@ -4059,28 +4058,69 @@ function syncUartDelBtn(){
   const btn = $('#uart-del-btn');
   if(!btn) return;
   const custom = uartCustomList();
-  /* 旧版本把 /dev/ttyS1 这类探测端口误存进了自定义列表，这里顺手清掉 */
-  if(v && serialPorts().includes(v) && custom.includes(v)){
+  /* 预置端口与已探测到的端口都不算自定义项 */
+  if(v && (UART_BASE.includes(v) || serialPorts().includes(v)) && custom.includes(v)){
     setUartCustomList(custom.filter(x=>x!==v));
     btn.style.display = 'none';
     return;
   }
   btn.style.display = (v && custom.includes(v)) ? '' : 'none';
 }
+/* 候选：预置的 ttyS1 / ttyS2 + 手填的自定义端口 */
 function uartOptionVals(){
-  return serialPorts();
+  const out = UART_BASE.slice();
+  uartCustomList().forEach(v=>{ if(!out.includes(v)) out.push(v); });
+  return out;
 }
 function renderUartPortSelect(current){
   const inp = $('#basic-uartport');
   if(!inp) return;
   const vals = uartOptionVals();
   const dd = $('#basic-uartport-dropdown');
-  if(dd) dd.innerHTML = vals.length
-    ? vals.map(v=>`<div class="port-opt" data-val="${esc(v)}">${esc(v)}</div>`).join('')
-    : '<div class="port-opt">未选择</div>';
-  inp.value = (current && vals.includes(current)) ? current : '';
-  inp.placeholder = '未选择';
+  if(dd) dd.innerHTML = vals.map(v=>`<div class="port-opt" data-val="${esc(v)}">${esc(v)}</div>`).join('');
+  const v = String(current == null ? '' : current).trim();
+  /* 未配置或配了本机型不存在的端口时回到默认 ttyS1（调制解调器） */
+  inp.value = vals.includes(v) ? v : UART_BASE[0];
+  inp.placeholder = UART_BASE[0];
   syncUartDelBtn();
+}
+/* 屏幕端口（仅 Nextion 用）：NextionDriver 虚拟串口、modem（屏幕挂双工板第二串口）、
+   以及 7628 剩下的 ttyS2 透传口。默认 NextionDriver。 */
+const SCREEN_BASE = ['/dev/ttyNextionDriver','modem','/dev/ttyS2'];
+const SCREEN_LS = 'mmdvm_screen_custom';
+function screenCustomList(){
+  try{ const a = JSON.parse(localStorage.getItem(SCREEN_LS)||'[]'); return Array.isArray(a)?a:[]; }
+  catch(e){ return []; }
+}
+function setScreenCustomList(a){ localStorage.setItem(SCREEN_LS, JSON.stringify(a)); }
+function syncScreenDelBtn(){
+  const v = $('#basic-screenport').value.trim();
+  const btn = $('#screen-del-btn');
+  if(!btn) return;
+  const custom = screenCustomList();
+  /* 预置项即使残留在旧缓存里也不显示删除 */
+  if(v && screenOptionVals().includes(v) && custom.includes(v)){
+    setScreenCustomList(custom.filter(x=>x!==v));
+    btn.style.display = 'none';
+    return;
+  }
+  btn.style.display = (v && custom.includes(v)) ? '' : 'none';
+}
+function screenOptionVals(){
+  const out = SCREEN_BASE.slice();
+  screenCustomList().forEach(v=>{ if(!out.includes(v)) out.push(v); });
+  return out;
+}
+function renderScreenPortSelect(current){
+  const inp = $('#basic-screenport');
+  if(!inp) return;
+  const vals = screenOptionVals();
+  const dd = $('#basic-screenport-dropdown');
+  if(dd) dd.innerHTML = vals.map(v=>`<div class="port-opt" data-val="${esc(v)}">${esc(v)}</div>`).join('');
+  const v = String(current == null ? '' : current).trim();
+  inp.value = vals.includes(v) ? v : SCREEN_BASE[0];
+  inp.placeholder = SCREEN_BASE[0];
+  syncScreenDelBtn();
 }
 /* I2C 端口自定义（无预置项，参照 UART 端口） */
 const I2C_LS = 'mmdvm_i2c_custom';
@@ -4134,15 +4174,25 @@ function togglePortDropdown(inputId){
   }
 }
 /* I2C 地址常用值：按设备类型给出 */
+const OLED_ADDRS = [['0x3C','SSD1306 / SH1106（128x64 常见）'], ['0x3D','SSD1306（SA0 拉高）']];
+const LCD_ADDRS  = [['0x27','PCF8574 背包'], ['0x3F','PCF8574A 背包']];
 const MODEM_ADDRS = [['0x22','MMDVM 双工板']];
 function addrOptionsHtml(pairs){
   return pairs.map(p=>`<div class="port-opt" data-val="${p[0]}">${p[0]}<span class="addr-note">${p[1]}</span></div>`).join('');
+}
+function screenAddrPairs(){
+  return ($('#basic-screentype').value === 'HD44780') ? LCD_ADDRS : OLED_ADDRS;
+}
+function renderScreenAddrOptions(){
+  const dd = $('#basic-screenaddr-dropdown');
+  if(dd) dd.innerHTML = addrOptionsHtml(screenAddrPairs());
 }
 function renderModemAddrOptions(){
   const dd = $('#basic-modemaddr-dropdown');
   if(dd) dd.innerHTML = addrOptionsHtml(MODEM_ADDRS);
 }
 const PORT_STATIC_RERENDER = {
+  'basic-screenaddr': renderScreenAddrOptions,
   'basic-modemaddr': renderModemAddrOptions
 };
 /* 打开下拉时重新拉一次 /api/ports（避免依赖状态轮询的缓存） */
@@ -4158,7 +4208,9 @@ async function refreshPortLists(){
 }
 const PORT_RERENDER = {
   'basic-uartport': ()=> renderUartPortSelect($('#basic-uartport').value),
-  'basic-i2cport': ()=> renderI2cPortSelect($('#basic-i2cport').value)
+  'basic-screenport': ()=> renderScreenPortSelect($('#basic-screenport').value),
+  'basic-i2cport': ()=> renderI2cPortSelect($('#basic-i2cport').value),
+  'basic-i2cbus': ()=> renderI2cBusOptions()
 };
 function closeAllPortDropdowns(){
   $$('.port-dropdown').forEach(d=>d.classList.remove('show'));
@@ -4325,6 +4377,13 @@ async function renderBasic(){
   $('#basic-modemaddr').value = m.modemI2cAddr || '';
   $('#basic-udpaddr').value = m.modemAddress || '';
   $('#basic-udpport').value = m.modemPort || '3334';
+  /* 屏幕类型 / 端口 / I2C 总线与地址 */
+  $('#basic-screentype').value = m.screenType || 'None';
+  I2C_BUSES = Array.isArray(m.i2cBuses) ? m.i2cBuses : [];
+  $('#basic-i2cbus').value = m.i2cBus ? ('/dev/i2c-' + m.i2cBus) : '';
+  $('#basic-screenaddr').value = m.screenAddr || '';
+  renderScreenPortSelect(m.screenPort || '');
+  syncScreenFields();
   syncProtocolFields();
   syncDmrTypeRule();
   layoutBasicRows();
@@ -4529,6 +4588,14 @@ function applyBusField(inpId){
   inp.value = (m && I2C_BUSES.includes(+m[1])) ? ('/dev/i2c-' + m[1]) : '';
   inp.placeholder = '未选择';
 }
+/* 屏幕 I2C 总线（HD44780 / OLED）下拉：只列 /dev/i2c-N */
+function renderI2cBusOptions(){
+  const dd = $('#basic-i2cbus-dropdown');
+  if(!dd) return;
+  dd.innerHTML = busOptionsHtml();
+  applyBusField('#basic-i2cbus');
+  fitI2cBusBox();
+}
 /* 按实际字体测量文本像素宽度，避免「未检出」被截断 */
 function measureTextPx(s, font){
   if(!measureTextPx.cv) measureTextPx.cv = document.createElement('canvas').getContext('2d');
@@ -4546,7 +4613,10 @@ function fitBusBox(boxSel, inpSel){
   const pad = (parseFloat(cs.paddingLeft) || 0) + (parseFloat(cs.paddingRight) || 0) + 28;   /* 右侧留出箭头位置 */
   box.style.width = Math.ceil(max + pad) + 'px';
 }
+function fitI2cBusBox(){ fitBusBox('#screen-bus-box', '#basic-i2cbus'); }
 function fitModemBusBox(){ fitBusBox('#modem-bus-box', '#basic-i2cport'); }
+$('#basic-i2cbus').addEventListener('input', fitI2cBusBox);
+$('#basic-i2cbus').addEventListener('change', ()=>{ applyBusField('#basic-i2cbus'); fitI2cBusBox(); });
 $('#basic-i2cport').addEventListener('input', fitModemBusBox);
 $('#basic-i2cport').addEventListener('change', ()=>{ applyBusField('#basic-i2cport'); fitModemBusBox(); });
 /* UART 端口 / I2C 端口与 I2C 地址：电脑版按显示内容自适应宽度 */
@@ -4563,15 +4633,45 @@ function fitAutoBox(box, inp){
 function fitPortBoxes(){
   const uart = $('#basic-uartport');
   if(uart) fitAutoBox(uart.closest('.port-combobox'), uart);
+  fitAutoBox($('#screen-port-box'), $('#basic-screenport'));
   fitModemBusBox();
+  fitI2cBusBox();
+  fitAutoBox($('#screenaddr-box'), $('#basic-screenaddr'));
   fitAutoBox($('#modemaddr-box'), $('#basic-modemaddr'));
 }
-['basic-uartport','basic-i2cport','basic-modemaddr'].forEach(id=>{
+['basic-uartport','basic-screenport','basic-i2cport','basic-i2cbus','basic-screenaddr','basic-modemaddr'].forEach(id=>{
   const el = document.getElementById(id);
   if(!el) return;
   el.addEventListener('input', fitPortBoxes);
   el.addEventListener('change', fitPortBoxes);
 });
+/* 屏幕类型决定显示哪一组字段：
+   None 隐藏端口行；Nextion 显示串口端口；HD44780 / OLED 显示 I2C 总线与地址 */
+function syncScreenFields(){
+  const t = $('#basic-screentype').value;
+  const isI2C = (t === 'HD44780' || t === 'OLED Type3' || t === 'OLED Type6');
+  $('.field-screenport').style.display = (t === 'None' || !t) ? 'none' : '';
+  $('#screen-port-box').style.display = isI2C ? 'none' : '';
+  $('#screen-bus-box').style.display = isI2C ? '' : 'none';
+  $('#screen-port-label-text').textContent = isI2C ? 'I2C 总线' : '屏幕端口';
+  if(isI2C){ $('#screen-del-btn').style.display = 'none'; renderI2cBusOptions(); }
+  else syncScreenDelBtn();
+  $('.field-screenaddr').style.display = isI2C ? '' : 'none';
+  const addr = $('#basic-screenaddr');
+  if(addr){
+    const isOled = (t === 'OLED Type3' || t === 'OLED Type6');
+    addr.placeholder = isOled ? '0x3C' : '0x27';
+    /* 换到 I2C 屏时补一个常见默认地址；已填的同类地址（如 OLED 0x3D）保留 */
+    if(isI2C){
+      const v = (addr.value || '').trim().toLowerCase();
+      const other = isOled ? ['0x27','0x3f'] : ['0x3c','0x3d'];
+      if(!v || other.includes(v)) addr.value = isOled ? '0x3C' : '0x27';
+    }
+  }
+  renderScreenAddrOptions();
+  fitPortBoxes();
+}
+$('#basic-screentype').addEventListener('change', syncScreenFields);
 async function saveBasic(){
   if(PREVIEW){ toast('预览模式：基本信息已“保存”（后端就绪后生效）'); return; }
   /* 保存期间给出明确反馈：按钮置灰改字 + 顶部提示，避免用户以为没点上而重复点击 */
@@ -4579,6 +4679,11 @@ async function saveBasic(){
   if(saveBtn){ saveBtn.disabled = true; saveBtn.textContent = '正在保存…'; }
   toast('正在保存，请稍候…', false, 60000);
   let uartPort = $('#basic-uartport').value.trim();
+  const screenTypeVal = $('#basic-screentype').value;
+  const screenIsI2C = (screenTypeVal === 'HD44780' || screenTypeVal === 'OLED Type3' || screenTypeVal === 'OLED Type6');
+  let screenPort = (screenTypeVal === 'None' || !screenTypeVal || screenIsI2C) ? '' : $('#basic-screenport').value.trim();
+  let i2cBus = screenIsI2C ? $('#basic-i2cbus').value.trim().replace(/^.*i2c-/, '') : '';
+  let screenAddr = screenIsI2C ? $('#basic-screenaddr').value.trim() : '';
   /* Duplex：RX/TX 同频为 0，异频为 1 */
   let duplex = (String($('#basic-rxfreq').value).trim() === String($('#basic-txfreq').value).trim()) ? '0' : '1';
   try{
@@ -4616,7 +4721,10 @@ async function saveBasic(){
       modemI2cAddr: $('#basic-modemaddr').value.trim(),
       udpAddress: $('#basic-udpaddr').value.trim(),
       udpPort: $('#basic-udpport').value.trim(),
-      duplex: duplex
+      screenType: screenTypeVal,
+      screenPort: screenPort,
+      i2cBus: i2cBus,
+      screenAddr: screenAddr
     })
   /* 保存要重写两份 ini 并落盘，留足余量，避免设备慢时被 8 秒超时打断 */
   }, 20000);
@@ -4741,7 +4849,23 @@ function autoAddUartPort(inputEl){
     syncUartDelBtn();
   }
 }
+function autoAddScreenPort(inputEl){
+  const v = inputEl.value.trim();
+  if(!v) return;
+  if(!/^\/[A-Za-z0-9._\/-]+$/.test(v)) return;
+  /* 下拉里选中的预置项（NextionDriver / modem / ttyS2）不写入自定义列表 */
+  if(screenOptionVals().includes(v) || /^modem$/i.test(v)){ syncScreenDelBtn(); return; }
+  const arr = screenCustomList();
+  if(!arr.includes(v)){
+    arr.push(v);
+    setScreenCustomList(arr);
+    renderScreenPortSelect($('#basic-screenport').value);
+  } else {
+    syncScreenDelBtn();
+  }
+}
 $('#basic-uartport').addEventListener('change', ()=> autoAddUartPort($('#basic-uartport')));
+$('#basic-screenport').addEventListener('change', ()=> autoAddScreenPort($('#basic-screenport')));
 $('#basic-i2cport').addEventListener('change', ()=> autoAddI2cPort($('#basic-i2cport')));
 /* 标题栏删除按钮：删除当前选中的自定义端口 */
 $('#uart-del-btn').addEventListener('click', ()=>{
@@ -4749,6 +4873,12 @@ $('#uart-del-btn').addEventListener('click', ()=>{
   if(!v) return;
   setUartCustomList(uartCustomList().filter(x=>x!==v));
   renderUartPortSelect('');
+});
+$('#screen-del-btn').addEventListener('click', ()=>{
+  const v = $('#basic-screenport').value.trim();
+  if(!v) return;
+  setScreenCustomList(screenCustomList().filter(x=>x!==v));
+  renderScreenPortSelect('');
 });
 $('#i2c-del-btn').addEventListener('click', ()=>{
   const v = $('#basic-i2cport').value.trim();
@@ -4842,7 +4972,7 @@ $('#logPause').addEventListener('click', function(){
   logPaused = !logPaused; this.textContent = logPaused?'继续':'暂停';
 });
 $('#logClear').addEventListener('click', clearLog);
-/* 日志卡片：按当前模式重启服务（网关模式重启两个，直连模式只重启 MMDVMHost） */
+/* 日志卡片：重启服务只重启 MMDVMHost（NextionDriver 与 DMRGateway 都不停不重启，台账 183） */
 $('#logRestart').addEventListener('click', ()=> svcAction('restart', 'mmdvmhost', false, true));
 
 /* ---- 高级：所有 INI 文件原文编辑（一次显示一个） ---- */
@@ -6216,6 +6346,9 @@ const addrIcon = `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" str
 /* ---- 通联信息 ---- */
 let liveTimer = null, liveStart = {}, idleTimer = null, idleDots = 0, liveIdle = {};
 let qsoTimer = null, lhSnapshot = '', qsoActive = false;
+/* 离开通联页的时刻。回页时据此判断是否需要让后端跳过缓存重算一次，
+   把离屏期间只存在于日志里的通联一次性补进「最近通联」列表。 */
+let qsoAwayAt = 0;
 /* 已渲染记录的签名集合：用于识别新增条目并播放插入动画 */
 let lhKeys = new Set();
 /* 最近通联节流：仅在通联结束/首次进入/超过 15s 时拉取 */
@@ -6223,6 +6356,9 @@ let lhLastFetch = 0, lhDirty = true, prevActive = false;
 /* lhForce：后端 7628 解析一次要 8~13 秒，平时允许复用旧缓存；
    只有「刚有通话结束」才要求后端跳过缓存立刻重算，保证新记录及时出现 */
 let lhForce = false, lhInFlight = false, lhQueued = false;
+/* lhSync：从别的页面切回通联页时置位，请求带上 sync=1 强制后端真正重算一次，
+   把离屏期间只存在于日志里的通联补齐（fresh 会命中 live 缓存，补不出来） */
+let lhSync = false;
 /* 槽位差分渲染缓存：内容未变时不重写 DOM */
 const slotPrev = {};
 /* 槽位当前已显示的呼号/ID：用于判断「新通话进入」还是「呼号补全」以触发对应动画 */
@@ -6234,24 +6370,26 @@ async function renderQso(){
   stopQsoTick();
   qsoGen++;
   lhDirty = true;
+  /* 离开通联页期间实时轮询已停，记录只在后端日志里。回页时让后端跳过缓存
+     真正重算一次，把离屏这段时间的通联一次性补齐到「最近通联」。 */
+  if(qsoAwayAt && Date.now() - qsoAwayAt > 2000){ lhForce = true; lhSync = true; }
+  qsoAwayAt = 0;
   try { await qsoOnce(); } catch(e) { console.warn('[qso] 首次刷新失败', e); }
   scheduleQso();
 }
 /* 1 秒轮询：后端只读缓存（地址查询走后台进程），单次响应约几十毫秒。
-   前台始终 1 秒，保证通联显示实时性；后台标签页降频到 30s */
-function qsoDelay(){
-  if(document.hidden) return 30000;
-  return 1000;
-}
+   不在通联界面或标签页在后台时轮询直接停止，不再降频空转 */
 function scheduleQso(){
   if(qsoTimer) return;
   if(!$('#view-qso').classList.contains('on')) return;
+  /* 标签页在后台时不再续排：彻底停掉轮询，回前台由 visibilitychange 重新拉起 */
+  if(document.hidden) return;
   qsoTimer = setTimeout(async ()=>{
     qsoTimer = null;
     /* 用 finally 保证轮询链条不中断：单次渲染异常不应让实时通联停在上一笔通话 */
     try { await qsoOnce(); } catch(e) { console.warn('[qso] 刷新失败', e); }
     scheduleQso();
-  }, qsoDelay());
+  }, 1000);
 }
 let qsoInFlight = null, qsoGen = 0;
 async function qsoOnce(){
@@ -6291,11 +6429,23 @@ async function lhRefresh(force){
 }
 /* 从后台切回前台时立即刷新一次 */
 document.addEventListener('visibilitychange', ()=>{
-  if(document.hidden){ qsoGen++; return; }
+  if(document.hidden){
+    qsoGen++;
+    /* 标签页在后台时彻底停掉通联轮询，不再每 30 秒空转一次；
+       回前台时按「离屏」同样处理，让后端补一次增量 */
+    if($('#view-qso') && $('#view-qso').classList.contains('on')){
+      stopQsoTick();
+      if(!qsoAwayAt) qsoAwayAt = Date.now();
+    }
+    return;
+  }
   /* 静态组页面：切回前台立即刷新一次 */
   if($('#view-tg') && $('#view-tg').classList.contains('on')){ renderTg(); return; }
   if(!$('#view-qso').classList.contains('on')) return;
   stopQsoTick();
+  /* 后台停留超过 2 秒才值得让后端重算，短暂切换不打断当前画面 */
+  if(qsoAwayAt && Date.now() - qsoAwayAt > 2000){ lhDirty = true; lhForce = true; lhSync = true; }
+  qsoAwayAt = 0;
   qsoOnce().then(scheduleQso);
 });
 function renderLive(l){
@@ -6455,8 +6605,14 @@ function startIdleTick(){
 function stopIdleTick(){ if(idleTimer){ clearInterval(idleTimer); idleTimer=null; } }
 function fmtDur(s){ s=Math.floor(s); const m=String(Math.floor(s/60)).padStart(2,'0'); const ss=String(s%60).padStart(2,'0'); return m+':'+ss; }
 async function renderLastheardLog(force){
-  /* 通话刚结束时必须绕过后端 30 秒复用窗口，否则前端看到的是上一帧 */
-  const lh = await api('/api/lastheard' + (force ? '?fresh=1' : ''));
+  /* 通话刚结束时必须绕过后端 30 秒复用窗口，否则前端看到的是上一帧；
+     sync 则要求后端无视 live 缓存真正重算，用于补齐离屏期间的通联 */
+  const sync = lhSync;
+  lhSync = false;
+  const q = [];
+  if(force) q.push('fresh=1');
+  if(sync) q.push('sync=1');
+  const lh = await api('/api/lastheard' + (q.length ? '?' + q.join('&') : ''));
   if(lh == null) return;   /* 请求失败时保留上一次列表，不显示预览记录 */
   const list = (lh||[]).slice(0, 50);
   const snap = JSON.stringify(list);
@@ -6473,6 +6629,13 @@ async function renderLastheardLog(force){
     const addr = r.addr || (call ? countryForCallsign(call) : '');
     const berNum = parseFloat(String(r.ber||'').replace('%',''));
     const berCls = (isFinite(berNum) && berNum > 3) ? ' bad' : '';
+    const lossNum = parseFloat(String(r.loss||'').replace('%',''));
+    const lossCls = (isFinite(lossNum) && lossNum > 3) ? ' bad' : '';
+    const berTxt = (r.ber == null || r.ber === '') ? '—' : esc(String(r.ber).replace('%',''));
+    const lossTxt = (r.loss == null || r.loss === '') ? '—' : esc(String(Number(String(r.loss).replace('%','')) === 0 ? 0 : Math.round(Number(String(r.loss).replace('%','')))));
+    /* 丢失只保留整数；手机版按位数补空格（见 .lh-loss-pad），使 1/2/3 位数字时「丢+比例」整体贴右对齐 */
+    const lossRaw = (r.loss == null || r.loss === '') ? '—' : String(Number(String(r.loss).replace('%','')) === 0 ? 0 : Math.round(Number(String(r.loss).replace('%',''))));
+    const lossPad = lossRaw === '—' ? 0 : Math.max(0, 3 - lossRaw.length);
     const g = (!isTx && r.gps && r.gps.lat != null && r.gps.lon != null) ? r.gps : null;
     const geoBtn = g
       ? `<button class="lh-geo" data-lat="${(+g.lat).toFixed(6)}" data-lon="${(+g.lon).toFixed(6)}" data-addr="${esc(g.addr||'')}" data-dist="${esc(g.dist==null?'':g.dist)}" data-base="${esc(g.base||'')}" title="查看 GPS 定位">${pin}</button>`
@@ -6487,7 +6650,8 @@ async function renderLastheardLog(force){
         <div class="lh-top">
           <span class="lh-call">${esc(call || id || '—')}</span>
           ${id ? `<span class="lh-id">${call ? esc(id) : ''}</span>` : ''}
-          <span class="lh-meta lh-ber">误码率<span class="lh-ber-v${berCls}">${esc(r.ber||'—')}</span></span>
+          <span class="lh-meta lh-loss"><span class="lh-lbl-pc">丢失</span><span class="lh-lbl-m">丢</span><span class="lh-loss-num"><span class="lh-loss-v${lossCls}">${lossTxt}</span></span><span class="lh-loss-pad">${' '.repeat(lossPad)}</span></span>
+          <span class="lh-meta lh-ber"><span class="lh-lbl-pc">误码率</span><span class="lh-lbl-m">误</span><span class="lh-ber-v${berCls}">${berTxt}</span></span>
           <span class="lh-dir ${isTx?'tx':'rx'}">${isTx?'TX':'RX'}</span>
           <span class="lh-dur">${esc(r.dur||0)}s</span>
         </div>
@@ -6546,9 +6710,7 @@ function stopCalMon(){
   if(sw) sw.checked = false;
   setCalBadge('已停止', 'off');
 }
-const UI_VER = '20261126a667';
-/* 界面显示的版本号：V0.<构建序号>，小数位最多 4 位；稳定前主版本保持 0 */
-function dashVer(){ return 'V1.00'; }
+const UI_VER = '20261219a005';
 /* forceMs：指定固定刷新周期（自动校准用 3000ms），省略则跟随下拉框 */
 function startCalMon(forceMs){
   stopCalTimer();
@@ -7703,11 +7865,10 @@ function stopFwPoll(){
   fwPollSeq++;   /* 让在途请求的回调失效，关闭弹窗/离开页面后不再排下一次 */
   if(fwPollTimer){ clearTimeout(fwPollTimer); fwPollTimer=null; }
 }
-/* 电台信息页“MMDVM 固件”行：显示当前固件版本与更新状态 */
-function fwRow(ver, state, color){
-  const v = $('#radio-fw-ver'), s = $('#radio-fw-state');
+/* 电台信息页“MMDVM 固件”行：只显示当前固件版本，更新状态只在弹窗里看 */
+function fwRow(ver){
+  const v = $('#radio-fw-ver');
   if(v && ver != null) v.textContent = ver;
-  if(s){ s.textContent = state || ''; s.style.color = color || 'var(--muted)'; }
 }
 function fwFmtSize(n){
   if(!n) return '—';
@@ -7734,18 +7895,16 @@ function fwShowReady(st){
 let radioFwCache = { t: 0, data: null };
 async function radioCheckFw(){
   if(!radioFwCache.data || Date.now() - radioFwCache.t > 10 * 60 * 1000){
-    if(!radioFwCache.data) fwRow(null, '检查中…', 'var(--muted)');
+    if(!radioFwCache.data) fwRow(null, '', 'var(--muted)');
     try{
       const j = await api('/api/fw?act=check');
       radioFwCache = { t: Date.now(), data: (j && j.ok) ? j : null };
     }catch(e){ radioFwCache = { t: Date.now(), data: null }; }
   }
   const d = radioFwCache.data;
-  if(!d || !$('#radio-fw-state')) return;
-  const cur = (d.current === 'unknown') ? '未知' : d.current;
-  if(d.updateAvailable) fwRow(cur, '有更新', 'var(--amber)');
-  else if(d.crossSeries) fwRow(cur, '需本地刷机', 'var(--muted)');
-  else fwRow(cur, '已是最新', 'var(--muted)');
+  if(!d || !$('#radio-fw-ver')) return;
+  /* 行内只显示版本号；「有更新」「已是最新」这类判断只在点开弹窗后显示 */
+  fwRow((d.current === 'unknown') ? '未知' : d.current, '', 'var(--muted)');
 }
 async function fwInit(){
   if(fwInitPending) return fwInitPending;   /* 进入电台页/打开弹窗可能连着触发，合并为一次 */
@@ -7753,7 +7912,7 @@ async function fwInit(){
     if(PREVIEW){ fwMsg('预览模式：不检查固件更新'); return null; }
     try{
       const r0 = await apiRequest('/api/fw?act=info');
-      if(r0.status === 404){ fwMsg('当前仪表盘版本过旧，没有固件更新接口，请先更新网页（仪表盘更新）。', true); return null; }
+      if(r0.status === 404){ fwMsg('当前固件版本过旧，没有固件更新接口，请本地刷入新固件。', true); return null; }
       const j = await r0.json();
       if(!j || !j.ok){ fwMsg('固件信息不可用', true); return null; }
       fwRow(j.current === 'unknown' ? '未知（旧固件）' : j.current);
@@ -7800,7 +7959,7 @@ async function fwCheck(){
   try{
     const r0 = await apiRequest('/api/fw?act=check');
     if(r0.status === 404){
-      fwMsg('当前仪表盘版本过旧，没有固件更新接口，请先更新网页（仪表盘更新）。', true);
+      fwMsg('当前固件版本过旧，没有固件更新接口，请本地刷入新固件。', true);
       if(act) act.disabled = true;
       return;
     }
@@ -7811,18 +7970,20 @@ async function fwCheck(){
     }else{
       fwChecked = j;
       const cur = (j.current === 'unknown') ? '未知' : j.current;
+      /* 检查结果全部在弹窗文案里说明，行内只保留版本号 */
+      fwRow(cur, '', 'var(--muted)');
       if(j.updateAvailable){
         fwMsg('发现新固件 ' + (j.versionName || j.latest) + '（当前 ' + cur + '）\n大小：' + fwFmtSize(j.size), false, otaNotesHtml(j.notes));
         if(act){ act.disabled = false; act.textContent = '下载并升级'; }
-        fwRow(cur, '有更新', 'var(--amber)');
-      }else if(j.crossSeries){
-        fwMsg(j.notes || '固件版本线不互通，请本地刷机升级');
+      }else if(j.crossSeries === 'new'){
+        fwMsg(j.crossMsg || '本机属于旧版本线，不能通过 OTA 升级，请本地刷机升级');
         if(act) act.disabled = true;
-        fwRow(cur, '需本地刷机', 'var(--muted)');
+      }else if(j.crossSeries === 'old'){
+        fwMsg(j.crossMsg || '线上清单是旧版本线，本机不支持回退，已是最新');
+        if(act) act.disabled = true;
       }else{
         fwMsg('已是最新固件 ' + (j.versionName || j.current));
         if(act) act.disabled = true;
-        fwRow(cur, '已是最新', 'var(--muted)');
       }
     }
   }catch(e){ fwMsg('检查失败', true); }
@@ -7929,9 +8090,11 @@ function fileToB64(file){
     r.readAsDataURL(file);
   });
 }
+/* ver 可以是纯文本，也可以是已转义好的 HTML（如屏幕型号里的 .fw-verpart 间距段），
+   两者都按 HTML 写入；调用方传进来的动态部分必须自己过 esc() */
 function flashRow(prefix, ver, state, color){
   const v = $('#' + prefix + '-ver'), s = $('#' + prefix + '-state');
-  if(v && ver != null) v.textContent = ver;
+  if(v && ver != null) v.innerHTML = ver;
   if(s){ s.textContent = state || ''; s.style.color = color || 'var(--muted)'; }
 }
 function flashBar(prefix, p){
@@ -7950,16 +8113,32 @@ function flashInfo(prefix, t, bad){
   el.style.color = bad ? 'var(--red)' : 'var(--text)';
 }
 function screenInfoText(j){
-  const ver = (j && j.version) ? ('V' + j.version) : '';
-  const model = (j && j.model) || '';
-  let t = '当前屏幕固件：' + (ver || '未知') + (model ? '（' + model + '）' : '');
+  /* 「最近刷入」单独占一行由 screenFileRow() 渲染，这里只留当前屏幕与已选文件 */
+  let t = '当前屏幕：' + screenVerText(j);
   t += screenFile ? '\n已选择：' + screenFile.name + '（' + fwFmtSize(screenFile.size) + '）' : '\n尚未选择文件。';
   return t;
 }
 function duplexInfoText(j){
-  return '当前仪表盘版本：' + ((j && j.version) || '—') +
-    '\n随包双工板固件：' + fwFmtSize(j && j.firmware) +
+  return '随包双工板固件：' + fwFmtSize(j && j.firmware) +
     (duplexFile ? '\n已选择：' + duplexFile.name + '（' + fwFmtSize(duplexFile.size) + '）' : '\n尚未选择文件。');
+}
+/* 屏幕型号确认：.tft 里不含型号明文（文件头只有分辨率，同分辨率存在多个
+   不同型号），无法自动比对，只能把屏幕实际回报的型号摆给用户人工核对。
+   未勾选则禁止刷写，避免把不匹配的固件写进屏幕。 */
+function screenModelOk(){
+  /* 型号核对挪到 uiConfirm 弹窗里（用户点 OK 即表示确认），
+     前端不再需要 checkbox 门禁 */
+  return true;
+}
+function screenModelSet(j){
+  const nameEl = $('#screen-model-name');
+  if(nameEl) nameEl.textContent = (j && j.model) ? j.model + (j.fwver ? ' V' + j.fwver : '') : '未知（屏幕无应答）';
+  screenSyncBtn();
+}
+/* 按钮可用性统一出口：已选文件 + 不在刷写中（型号确认挪到 uiConfirm） */
+function screenSyncBtn(){
+  if(screenBusy) return;
+  screenBtn(!screenFile);
 }
 function screenBtn(disabled, text){
   const b = $('#screen-action'); if(!b) return;
@@ -7978,33 +8157,68 @@ function duplexStopPoll(){
   if(duplexTimer){ clearTimeout(duplexTimer); duplexTimer = null; }
 }
 /* 电台信息页行内状态 + 弹窗初始信息；进入电台页与打开弹窗都会调用 */
+/* 屏幕型号行：型号在前，固件版本放括号里；取不到版本时只显示型号 */
+function screenVerText(j){
+  return screenVerHtml(j).replace(/<[^>]*>/g, '');
+}
+/* 型号与固件版本之间留出一段固定间距（需要 HTML 才能单独定位版本号），
+   纯文本场景用 screenVerText() 去掉标签 */
+function screenVerHtml(j){
+  const model = esc((j && j.model) || '');
+  const ver = (j && j.version) ? ('V' + esc(j.version)) : '';
+  if(model && ver) return model + '<span class="fw-verpart">（' + ver + '）</span>';
+  return model || ver || '未知';
+}
+/* 最近一次刷入的固件包文件名（后端从 overlay 记忆，重启后仍可显示）。
+   后端存的是 URL 转义串（纯 ASCII），显示前还原中文 */
+function decName(s){
+  if(!s) return '';
+  try{ return decodeURIComponent(s); }catch(e){ return s; }
+}
+/* 屏幕型号行只显示型号与固件版本，最近刷入的包名放在更新弹窗里 */
+function screenFileRow(j){
+  const el = $('#screen-last');
+  if(el) el.textContent = '最近刷入：' + ((j && j.file) ? decName(j.file) : '—');
+}
 async function screenInit(){
   if(PREVIEW){ flashRow('radio-screen', '预览模式', '', 'var(--muted)'); return null; }
   let j = null;
-  try{ j = await api('/api/screen?act=status'); }catch(e){ return null; }
-  if(!j || !j.ok) return null;
-  /* 版本列显示屏幕实际应答的固件版本与型号（原来这里传 null，会永远停在「读取中…」） */
-  const ver = j.version ? ('V' + j.version + (j.model ? '（' + j.model + '）' : '')) : '未知';
-  if(j.phase === 'writing'){ flashRow('radio-screen', ver, '刷写中 ' + (j.pct || 0) + '%', 'var(--amber)'); screenBusy = true; }
-  else if(j.phase === 'done'){ flashRow('radio-screen', ver, '已刷写', 'var(--green)'); screenBusy = false; }
-  else if(j.phase === 'error'){ flashRow('radio-screen', ver, '上次失败', 'var(--red)'); screenBusy = false; }
-  else { flashRow('radio-screen', ver, '', 'var(--muted)'); screenBusy = false; }
+  try{ j = await api('/api/screen?act=status'); }catch(e){ j = null; }
+  if(!j || !j.ok) j = { ok: true };
+
+  /* 实时探测（走 0x82 仪表盘通道）：每次进入电台信息页都走 NextionDriver dashboard pty 探测，
+     不依赖 info.txt 里上次刷写留下的静态记录；失败时回退到原来的逻辑 */
+  try{
+    const si = await api('/api/screeninfo');
+    if(si && si.ok && si.screen){
+      j.model = si.screen;
+      j.version = si.screenfw || '';
+      if(si.flashKb) j.flashKb = si.flashKb;
+    }
+  }catch(e){ /* 探测失败就保留原来的值 */ }
+
+  /* 版本列显示屏幕实际应答的型号与固件版本（原来这里传 null，会永远停在「读取中…」）。
+     行内只放版本号，更新进度与结果只在弹窗里显示 */
+  const ver = screenVerHtml(j);
+  screenFileRow(j);
+  screenBusy = (j.phase === 'writing');
+  flashRow('radio-screen', ver, '', 'var(--muted)');
   if($('#screenModal').classList.contains('show')){
     flashInfo('screen', screenInfoText(j));
-    screenBtn(screenBusy || !screenFile);
+    screenModelSet(j);
+    screenSyncBtn();
     if(screenBusy) screenStartPoll();
   }
   return j;
 }
 async function duplexInit(){
-  if(PREVIEW){ flashRow('radio-duplex', '预览模式', '', 'var(--muted)'); return null; }
+  if(PREVIEW){ flashRow('radio-duplex', null, '预览模式', 'var(--muted)'); return null; }
   let j = null;
   try{ j = await api('/api/duplex?act=status'); }catch(e){ return null; }
   if(!j || !j.ok) return null;
-  if(j.phase === 'writing'){ flashRow('radio-duplex', null, '刷写中', 'var(--amber)'); duplexBusy = true; }
-  else if(j.phase === 'done'){ flashRow('radio-duplex', null, '已刷写', 'var(--green)'); duplexBusy = false; }
-  else if(j.phase === 'error'){ flashRow('radio-duplex', null, '上次失败', 'var(--red)'); duplexBusy = false; }
-  else { flashRow('radio-duplex', null, '', 'var(--muted)'); duplexBusy = false; }
+  /* 行内不显示更新状态，进度与结果只在弹窗里看 */
+  duplexBusy = (j.phase === 'writing');
+  flashRow('radio-duplex', null, '', 'var(--muted)');
   if($('#duplexModal').classList.contains('show')){
     flashInfo('duplex', duplexInfoText(j));
     duplexBtn(duplexBusy || !duplexFile);
@@ -8016,17 +8230,22 @@ async function openScreenModal(){
   const m = $('#screenModal'); if(!m) return;
   m.classList.add('show');
   flashInfo('screen', '读取中…');
+  /* 先按「无记录」渲染，接口失败时不会停在「读取中…」 */
+  screenFileRow(null);
   const j = await screenInit();
-  if(j && j.phase === 'done') flashInfo('screen', '上次刷写已完成。\n' + screenInfoText(j));
-  if(j && j.phase === 'error') flashInfo('screen', '上次刷写失败：' + (j.error || '未知原因') + '\n通话服务已尝试恢复。', true);
+  /* 回填上次选的屏幕波特率：后端从 overlay 上读，重开页面也能带出来 */
+  const sel = $('#screen-sbaud');
+  if(sel && j && j.sbaud) sel.value = String(j.sbaud);
+  if(j && j.phase === 'done') flashInfo('screen', '上次更新已完成。\n' + screenInfoText(j));
+  if(j && j.phase === 'error') flashInfo('screen', '上次更新失败：' + (j.error || '未知原因') + '\n通话服务已尝试恢复。', true);
 }
 async function openDuplexModal(){
   const m = $('#duplexModal'); if(!m) return;
   m.classList.add('show');
   flashInfo('duplex', '读取中…');
   const j = await duplexInit();
-  if(j && j.phase === 'done') flashInfo('duplex', '上次刷写已完成。');
-  if(j && j.phase === 'error') flashInfo('duplex', '上次刷写失败：' + (j.error || '未知原因') + '\n若双工板停在 bootloader，重新上电即可恢复原固件。', true);
+  if(j && j.phase === 'done') flashInfo('duplex', '上次更新已完成。');
+  if(j && j.phase === 'error') flashInfo('duplex', '上次更新失败：' + (j.error || '未知原因') + '\n若双工板停在 bootloader，重新上电即可恢复原固件。', true);
 }
 /* chained setTimeout 单飞轮询：上一次请求结束才排下一次；连续失败 15 次放弃 */
 function screenStartPoll(){
@@ -8040,38 +8259,45 @@ function screenStartPoll(){
     try{
       const j = await api('/api/screen?act=status');
       if(!alive()) return;
-      const ver = (j && j.version) ? ('V' + j.version + (j.model ? '（' + j.model + '）' : '')) : '未知';
+      const ver = screenVerHtml(j);
+      screenFileRow(j);
       if(!j || j.ok === false) bad = true;
       else if(j.phase === 'writing'){
         keep = true;
         const pct = j.pct || 0;
         flashBar('screen', pct);
-        flashInfo('screen', '正在刷写串口屏固件… ' + pct + '%\n刷写期间通话服务已暂停，完成后自动恢复。');
-        flashRow('radio-screen', ver, '刷写中 ' + pct + '%', 'var(--amber)');
-        screenBtn(true, '刷写中…');
+        flashInfo('screen', '正在更新串口屏固件… ' + pct + '%\n更新期间通话服务已暂停，完成后自动恢复。');
+        flashRow('radio-screen', ver, '', 'var(--muted)');
+        screenBtn(true, '更新中…');
       }else if(j.phase === 'done'){
         screenBusy = false;
         flashBar('screen', 100);
-        flashInfo('screen', '刷写完成，串口屏已运行新固件。\n' + screenInfoText(j) + '\n若屏幕无显示，请断电重启一次。');
-        flashRow('radio-screen', ver, '已刷写', 'var(--green)');
-        screenBtn(false, '开始刷写');
+        flashInfo('screen', '更新完成，串口屏已运行新固件。\n' + screenInfoText(j) + '\n若屏幕无显示，请断电重启一次。\n\n通话服务当前暂停。');
+        flashRow('radio-screen', ver, '', 'var(--muted)');
+        screenBtn(false, '开始更新');
+        screenSyncBtn();
+        /* 后台脚本不再自动启动服务，检测到 svcStopped 弹框让用户决定 */
+        if(j.svcStopped) await screenPromptStartSvc('屏幕固件刷写完成');
       }else if(j.phase === 'error'){
         screenBusy = false;
         flashBar('screen', null);
-        flashInfo('screen', '刷写失败：' + (j.error || '未知原因') + '\n通话服务已尝试恢复，请检查接线后重试。', true);
-        flashRow('radio-screen', ver, '上次失败', 'var(--red)');
+        flashInfo('screen', '更新失败：' + (j.error || '未知原因') + '\n通话服务当前暂停，请检查接线后重试。', true);
+        flashRow('radio-screen', ver, '', 'var(--muted)');
         screenBtn(false, '重试');
+        screenSyncBtn();
+        if(j.svcStopped) await screenPromptStartSvc('屏幕固件刷写失败');
       }else{
         screenBusy = false;
         flashRow('radio-screen', ver, '', 'var(--muted)');
-        screenBtn(false, '开始刷写');
+        screenBtn(false, '开始更新');
+        screenSyncBtn();
       }
     }catch(e){ bad = true; }
     finally{
       if(bad){
         screenFails++;
         if(screenFails > 15){
-          flashInfo('screen', '获取刷写状态失败，请刷新页面查看结果。', true);
+          flashInfo('screen', '获取更新状态失败，请刷新页面查看结果。', true);
           screenTimer = null;
           return;
         }
@@ -8098,30 +8324,30 @@ function duplexStartPoll(){
         keep = true;
         flashBar('duplex', 50);
         flashInfo('duplex', '正在写入双工板固件…\n设备处于串口 ISP 模式，请勿断电。');
-        flashRow('radio-duplex', null, '刷写中', 'var(--amber)');
-        duplexBtn(true, '刷写中…');
+        flashRow('radio-duplex', null, '', 'var(--muted)');
+        duplexBtn(true, '更新中…');
       }else if(j.phase === 'done'){
         duplexBusy = false;
         flashBar('duplex', 100);
-        flashInfo('duplex', '刷写完成，双工板已复位并运行新固件。');
-        flashRow('radio-duplex', null, '已刷写', 'var(--green)');
-        duplexBtn(false, '开始刷写');
+        flashInfo('duplex', '更新完成，双工板已复位并运行新固件。');
+        flashRow('radio-duplex', null, '', 'var(--muted)');
+        duplexBtn(false, '开始更新');
       }else if(j.phase === 'error'){
         duplexBusy = false;
         flashBar('duplex', null);
-        flashInfo('duplex', '刷写失败：' + (j.error || '未知原因') + '\n若双工板停在 bootloader，重新上电即可恢复正常固件。', true);
-        flashRow('radio-duplex', null, '上次失败', 'var(--red)');
+        flashInfo('duplex', '更新失败：' + (j.error || '未知原因') + '\n若双工板停在 bootloader，重新上电即可恢复正常固件。', true);
+        flashRow('radio-duplex', null, '', 'var(--muted)');
         duplexBtn(false, '重试');
       }else{
         duplexBusy = false;
-        duplexBtn(false, '开始刷写');
+        duplexBtn(false, '开始更新');
       }
     }catch(e){ bad = true; }
     finally{
       if(bad){
         duplexFails++;
         if(duplexFails > 15){
-          flashInfo('duplex', '获取刷写状态失败，请刷新页面查看结果。', true);
+          flashInfo('duplex', '获取更新状态失败，请刷新页面查看结果。', true);
           duplexTimer = null;
           return;
         }
@@ -8136,31 +8362,115 @@ function duplexStartPoll(){
    实测 11MB 的 .tft 在此速率下约 5 分钟，115200 需 20 分钟以上。 */
 const SCREEN_BAUD = 512000;
 /* 预计耗时：按 512000 下的实测吞吐估算（11,189,744 字节约 300 秒）。 */
+/* 刷写速率：数据在 7628→STM32→屏幕 这条链路上跑多快，与屏幕固件自身波特率无关。
+   512000 是实测值（42KB/s）；921600 依赖 7628 的分数分频，失败会自动中止不会刷坏。 */
+function screenXbaud(){
+  const el = $('#screen-xbaud');
+  const v = el ? parseInt(el.value, 10) : 512000;
+  return (v === 921600) ? 921600 : 512000;
+}
 function screenEta(size){
-  const sec = Math.max(60, Math.round(size / 37300));
+  /* 吞吐按实测反推：512000 约 42KB/s，921600 约 67KB/s（受屏幕 4096 字节 ACK 限制）。 */
+  const rate = (screenXbaud() === 921600) ? 67000 : 42000;
+  const sec = Math.max(60, Math.round(size / rate));
   const m = Math.round(sec / 60);
   return m < 1 ? '约 1 分钟' : ('约 ' + m + ' 分钟');
 }
+/* 屏幕固件自身配置的波特率：与 .tft 工程 Program.s 的 baud= 对应。
+   刷完后 UART2 切到这一档，开机脚本也靠它恢复，选错会导致屏幕不应答。 */
+function screenSbaud(){
+  const el = $('#screen-sbaud');
+  const v = el ? parseInt(el.value, 10) : 115200;
+  return (v > 0) ? v : 115200;
+}
+/* 屏幕相关操作后统一弹框：服务停着时让用户决定要不要立即启动。
+   title 如 "屏幕固件刷写完成"/"自动探测完成"/"设置完成"。 */
+async function screenPromptStartSvc(title){
+  const startNow = await uiConfirm(
+    title + '，通话服务当前处于暂停状态。\n\n是否立即启动 MMDVM 服务？',
+    { title: title, okText: '立即启动', cancelText: '稍后手动启动' }
+  );
+  if(!startNow){ flashInfo('screen', '服务已暂停，可在「服务管理」中手动启动。'); return; }
+  flashInfo('screen', '正在启动 MMDVM 服务…');
+  try{
+    /* 2026-12-19（台账 183）：只重启 MMDVMHost；NextionDriver 提供 /dev/ttyNextionDriver
+       的 pty 节点，刷屏/探测只停 MMDVMHost 以释放 ttyS1，无需动 NextionDriver（也不动 DMRGateway） */
+    await apiFetch('/api/services?key=mmdvmhost&act=restart', { method:'POST' }, 15000);
+    toast('MMDVM 服务已启动');
+    flashInfo('screen', 'MMDVM 服务已启动。');
+  }catch(e){
+    flashInfo('screen', '服务启动请求已发出，请稍候刷新页面确认状态。');
+  }
+}
+/* 「确认」按钮：只改 STM32 屏幕口 UART2 + 落盘，屏幕本体速率不动。
+   停服务抢独占，成功后弹确认框让用户决定是否立即启动 MMDVM 服务。 */
+async function screenSbaudSet(){
+  if(PREVIEW){ toast('预览模式：不会写入固件'); return; }
+  const b = screenSbaud();
+  if(!(await uiConfirm('将把 STM32 屏幕口 UART2 波特率设为 ' + b + '。\n\n屏幕本体速率不变，只改 UART2 并写入开机配置。\n设置期间通话服务会暂停。\n\n是否继续？',
+      { title: '矫正屏幕口波特率', okText: '确认设置' }))) return;
+  const btn = $('#screen-sbaud-set');
+  if(btn) btn.disabled = true;
+  flashInfo('screen', '正在设置 STM32 屏幕口波特率 ' + b + '（服务已暂停）…');
+  let svcStopped = false;
+  try{
+    const j = await apiFetch('/api/screen?act=setbaud&baud=' + encodeURIComponent(b), { method:'POST' }, 60000);
+    if(j && j.ok){
+      svcStopped = !!j.svcStopped;
+      flashInfo('screen', 'STM32 屏幕口波特率已设为 ' + b + '。');
+      toast('波特率设置成功');
+      /* 服务停着，弹框让用户决定 */
+      if(svcStopped) await screenPromptStartSvc('波特率设置完成');
+      screenInit();
+    }else{
+      flashInfo('screen', '设置失败：' + ((j && j.error) || '未知原因'), true);
+    }
+  }catch(e){ flashInfo('screen', '设置失败：' + (e.message || e), true); }
+  finally{ if(btn) btn.disabled = false; }
+}
 async function screenAction(){
-  if(PREVIEW){ toast('预览模式：不会刷写固件'); return; }
+  if(PREVIEW){ toast('预览模式：不会写入固件'); return; }
   if(!screenFile){ toast('请先选择 .tft 文件'); return; }
-  /* 先弹预计时间，用户确认后才动服务；取消则什么都不改 */
-  if(!(await uiConfirm('即将把 ' + screenFile.name + '（' + fwFmtSize(screenFile.size) + '）刷入串口屏。\n\n预计需要 ' + screenEta(screenFile.size) + '。\n刷写期间通话服务会停止，屏幕会短暂无显示，过程请勿断电。\n\n是否继续？',
-      { title: '串口屏固件刷写', okText: '开始刷写' }))) return;
-  screenBtn(true, '准备中…');
+  /* 型号门禁：.tft 里没有型号信息，只能靠人工核对，未勾选一律不允许刷写 */
+  if(!screenModelOk()){ toast('请先勾选确认屏幕型号一致'); return; }
+  /* 先停服务（抢锁+释放内存），停完再弹型号核对。
+     旧顺序是先弹核对、用户确认后才停服务，用户看弹窗那几秒服务还在跑，
+     如果最后取消则毫无开销；但停服务本身需要 2-3 秒，放在用户确认之后
+     会让点了"开始更新"的人等待更长时间。
+     新顺序改为：点按钮 → 停服务（几秒） → 弹核对 → 用户取消则恢复服务。
+     prep 失败则直接 return（服务没停、锁没抢到，无需 cancel）。 */
+  screenBtn(true, '正在停止服务…');
   flashInfo('screen', '正在停止通话服务并释放内存…');
   flashBar('screen', 0);
   let prepped = false;
   try{
-    /* 关键：先停服务腾出物理内存，再传文件。
-       /tmp 是 tmpfs，11MB 固件全占内存，服务不停必然 OOM 死机。 */
-    const p = await apiFetch('/api/screen?act=prep', { method:'POST' }, 30000);
-    if(!p || p.ok === false){ flashInfo('screen', (p && p.error) || '无法停止通话服务', true); screenBtn(false, '重试'); return; }
+    const p = await apiFetch('/api/screen?act=prep&sbaud=' + encodeURIComponent(screenSbaud()) + '&xbaud=' + screenXbaud() + '&mok=1', { method:'POST' }, 30000);
+    if(!p || p.ok === false){
+      flashInfo('screen', (p && p.error) || '无法停止通话服务', true);
+      screenBtn(false, '重试');
+      return;   /* prep 失败：服务没停、锁没抢到，无需 cancel */
+    }
     prepped = true;
-    screenBtn(true, '上传中…');
-    flashInfo('screen', '正在上传固件…');
-    /* 原始二进制流式上传，后端分块落盘，峰值内存只有 64KB */
-    const j = await apiFetch('/api/screen?act=upload',
+  }catch(e){
+    flashInfo('screen', '停止服务失败：' + (e.message || e), true);
+    screenBtn(false, '重试');
+    return;
+  }
+  /* 停服务成功后再弹核对。用户取消必须调 cancel 恢复服务并释放锁，
+     否则设备会一直处于停服状态、900 秒锁残留导致后续操作被拒。 */
+  const modelTxt = (($('#screen-model-name')||{}).textContent || '未知');
+  if(!(await uiConfirm('固件包：' + screenFile.name + '（' + fwFmtSize(screenFile.size) + '）\n屏幕型号：' + modelTxt + '\n预计耗时：' + screenEta(screenFile.size),
+      { title: '串口屏固件更新', okText: '开始更新' }))) {
+    try{ await apiFetch('/api/screen?act=cancel', { method:'POST' }, 30000); }catch(e){}
+    screenBtn(false);
+    return;
+  }
+  /* 用户确认后正式开始上传 */
+  screenBtn(true, '上传中…');
+  flashInfo('screen', '正在上传固件…');
+  try{
+    const j = await apiFetch('/api/screen?act=upload&name=' + encodeURIComponent(screenFile.name)
+      + '&sbaud=' + encodeURIComponent(screenSbaud()) + '&xbaud=' + screenXbaud() + '&mok=1',
       { method:'POST', headers:{ 'Content-Type':'application/octet-stream' }, body: screenFile }, 300000);
     if(j && j.ok){ screenBusy = true; screenFails = 0; screenStartPoll(); }
     else { flashInfo('screen', (j && j.error) || '上传失败', true); screenBtn(false, '重试'); }
@@ -8168,17 +8478,17 @@ async function screenAction(){
     flashInfo('screen', '上传失败：' + (e.message || e), true);
     screenBtn(false, '重试');
   }finally{
-    /* 上传阶段出错时必须把服务拉回来，否则设备一直处于停服状态 */
+    /* 上传阶段出错时必须把服务拉回来，否则设备一直停服 */
     if(prepped && !screenBusy){
       try{ await apiFetch('/api/screen?act=cancel', { method:'POST' }, 30000); }catch(e){}
     }
   }
 }
 async function duplexAction(){
-  if(PREVIEW){ toast('预览模式：不会刷写固件'); return; }
+  if(PREVIEW){ toast('预览模式：不会写入固件'); return; }
   if(!duplexFile){ toast('请先选择 .bin 文件'); return; }
   if(!(await uiConfirm('将把 ' + duplexFile.name + '（' + fwFmtSize(duplexFile.size) + '）写入双工板。\n设备会先停服务并让 STM32 进入串口 ISP 模式，过程请勿断电。是否继续？',
-      { title: '双工板固件刷写', okText: '开始刷写' }))) return;
+      { title: '双工板固件更新', okText: '开始更新' }))) return;
   duplexBtn(true, '上传中…');
   flashInfo('duplex', '正在上传固件…');
   let started = false;
@@ -8200,8 +8510,52 @@ function bindScreenModal(){
   $('#screen-pick').addEventListener('click', ()=> $('#screen-file').click());
   $('#screen-file').addEventListener('change', e=>{
     screenFile = (e.target.files && e.target.files[0]) || null;
-    screenBtn(screenBusy || !screenFile);
+    screenSyncBtn();
     screenInit();
+  });
+  /* 波特率「确认」按钮：把选中档位设为屏幕默认波特率 */
+  const sbs = $('#screen-sbaud-set');
+  if(sbs) sbs.addEventListener('click', screenSbaudSet);
+  /* 「自动探测」按钮：停服务 → mmdvm-screen model 逐档扫 → 把探测到的波特率填进下拉框 */
+  $('#screen-probe-baud').addEventListener('click', async () => {
+    if(PREVIEW){ toast('预览模式'); return; }
+    const btn = $('#screen-probe-baud');
+    if(!btn || btn.disabled) return;
+    btn.disabled = true;
+    const prevTxt = btn.textContent;
+    btn.textContent = '探测中…';
+    let svcStopped = false;
+    try{
+      const j = await apiFetch('/api/screen?act=probebaud', { method:'POST' }, 60000);
+      if(j && j.ok){
+        svcStopped = !!j.svcStopped;
+        /* 把探测到的波特率设到下拉框；下拉框没有该值时（921600 以外的怪档位）不处理 */
+        const sel = $('#screen-sbaud');
+        if(sel){
+          const opt = sel.querySelector('option[value="' + j.baud + '"]');
+          if(opt){
+            sel.value = String(j.baud);
+            toast('探测完成，屏幕实际波特率 ' + j.baud);
+          }else{
+            toast('探测完成：' + j.baud + '（非预设档，下拉框未更新）');
+          }
+        }
+        /* 如果探测时同时拿到了屏幕型号（mmdvm-screen model 会返回 comok），顺便更新一下界面上的型号显示 */
+        if(j.model){
+          const nm = $('#screen-model-name');
+          if(nm) nm.textContent = j.model + (j.fwver ? ' V' + j.fwver : '');
+        }
+      }else{
+        flashInfo('screen', '自动探测失败：' + ((j && j.error) || '未知原因'), true);
+      }
+    }catch(e){
+      flashInfo('screen', '自动探测失败：' + (e.message || e), true);
+    }finally{
+      btn.disabled = false;
+      btn.textContent = prevTxt;
+    }
+    /* 探测成功且服务停着：弹框让用户决定要不要立即启动 */
+    if(svcStopped) await screenPromptStartSvc('自动探测完成');
   });
   /* 「在线固件」按钮当前禁用，占位待启用 */
   const onl = $('#screen-online');
@@ -8580,7 +8934,6 @@ function bindDmrAudio(){
 /* ---------- 启动 ---------- */
 bindCal();
 bindTg();
-bindOtaModal();
 bindFwModal();
 bindScreenModal();
 bindDuplexModal();

@@ -1,0 +1,60 @@
+#!/bin/sh
+# NextionDriver 的呼号库路径迁移（幂等，升级后首次开机执行）。
+#
+# /etc/NextionDriver.ini 是 conffile，保留配置升级时设备上的旧文件不会被镜像覆盖，
+# 旧内容里 DMRidFile=users.csv 指向的文件已从 sysupgrade 保留清单移除，
+# 不迁移的话屏幕上的呼号会全部变空。这里统一改成与 MMDVMHost、仪表盘共用的两份库。
+#
+# 用 awk 而不是 sed：需要在段内替换两行、缺行时补行，sed 替换串里塞 \n
+# 在 busybox 上行为不一致；awk 逐行判定更可控。
+INI=/etc/NextionDriver.ini
+[ -f "$INI" ] || exit 0
+
+GLOBAL=/etc/mmdvm/ids-world.csv
+CN=/etc/mmdvm/ids-cn.csv
+
+# 两行都已就位就完全不动文件：避免每次升级都重写 conffile（也保住注释）
+grep -q "^DMRidFile=$GLOBAL" "$INI" && grep -q "^DMRidFileCN=$CN" "$INI" && exit 0
+
+# 先统一去掉 CR 再处理：仓库里的 ini 是 CRLF，awk 补出的新行是 LF，
+# 不规范化会在同一份文件里混两种行尾。NextionDriver 解析用 strtok 按
+# " \t=\r\n" 切分，纯 LF 完全兼容。
+tr -d '\r' < "$INI" | awk -v g="$GLOBAL" -v c="$CN" '
+# 段内完全没有 DMRidFile 时，在段尾补出来
+function tail_missing() {
+	if (inseg && !haveG) {
+		print "DMRidFile=" g
+		print "DMRidFileCN=" c
+	}
+}
+/^\[/ {
+	tail_missing()
+	inseg = ($0 ~ /^\[NextionDriver\]/)
+	haveG = 0; haveC = 0
+	if (inseg) seen = 1
+	print
+	next
+}
+inseg && /^DMRidFile=/ {
+	# 全球库与中文库两行紧挨着输出，CN 不会落到段尾
+	print "DMRidFile=" g
+	print "DMRidFileCN=" c
+	haveG = 1; haveC = 1
+	next
+}
+# 段内已有的 DMRidFileCN 已由上一分支一并输出，这里丢弃以免重复
+inseg && /^DMRidFileCN=/ { next }
+{ print }
+END {
+	tail_missing()
+	# 整份文件都没有 [NextionDriver] 段：补一个最小段
+	if (!seen) {
+		print ""
+		print "[NextionDriver]"
+		print "DMRidFile=" g
+		print "DMRidFileCN=" c
+	}
+}
+' > "$INI.new" && mv "$INI.new" "$INI"
+
+exit 0

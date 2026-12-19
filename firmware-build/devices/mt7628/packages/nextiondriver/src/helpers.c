@@ -33,9 +33,342 @@
 #include <fcntl.h>
 #include <time.h>
 #include <sys/stat.h>
+#include <sys/mman.h>
+#include <strings.h>
 
 #include "NextionDriver.h"
 #include "helpers.h"
+
+
+/* ------------------------------------------------------------------
+ * 呼号库：只读 mmap + 二分，不再整份读进内存
+ *
+ * 上游把 users.csv（32 万行）逐条 malloc 成 users[]，再加一份排序索引
+ * usersCALL_IDX[]，光指针与字符串就吃掉 40MB 以上，还要在栈上开
+ * 1.2MB 的 userindexes[]。7628 只有 128MB 内存，这套结构一加载就换页。
+ *
+ * 现在：
+ *   - 两份库都按 RADIO_ID 升序，直接 mmap，页面由 page cache 与
+ *     MMDVMHost、仪表盘共享同一份物理内存，本进程不再复制一份；
+ *   - 查询走零索引二分（字节偏移取中点再回溯到行首），不建索引数组；
+ *   - 只在 users[] 里保留最近用到的 USER_CACHE 条，供界面直接引用；
+ *   - 加载时校验有序性，乱序则告警并退化为线性查找。
+ *
+ * 两份库：
+ *   ids-world.csv        ID,呼号,名,姓,城市,省,国家，全球，有表头，按 ID 升序
+ *   ids-cn.csv           ID,呼号,名,姓,城市,省,国家，中文区，有表头
+ * 中文区 ID 先查中文库拿详情，没有再落到全球库。
+ * ------------------------------------------------------------------ */
+
+typedef struct udb_map {
+    char*  data;
+    size_t size;
+    int    keyOf[16];   /* 第 n 列对应哪个字段（0..6），-1 表示该列不用 */
+    int    hasHeader;
+    int    sorted;
+    unsigned int rows;
+} udb_map_t;
+
+static udb_map_t userdb_main;
+static udb_map_t userdb_cn;
+
+/* users[] 轮转写入位置：每条查询占用一个槽，槽满后覆盖最旧的 */
+static int userdb_slot = 0;
+
+static void udb_map_clear(udb_map_t* m)
+{
+    if (m->data != NULL) munmap(m->data, m->size);
+    m->data = NULL;
+    m->size = 0;
+    m->hasHeader = 0;
+    m->sorted = 0;
+    m->rows = 0;
+}
+
+static void userdb_unmap(void)
+{
+    udb_map_clear(&userdb_main);
+    udb_map_clear(&userdb_cn);
+}
+
+static size_t udb_line_start(const udb_map_t* m, size_t pos)
+{
+    if (pos > m->size) pos = m->size;
+    while (pos > 0 && m->data[pos - 1] != '\n') pos--;
+    return pos;
+}
+
+static size_t udb_line_end(const udb_map_t* m, size_t pos)
+{
+    while (pos < m->size && m->data[pos] != '\n') pos++;
+    return pos;
+}
+
+/* 行首数字字段；首字符不是数字（表头/空行）返回 0xFFFFFFFF */
+static unsigned int udb_parse_id(const udb_map_t* m, size_t begin, size_t end)
+{
+    unsigned int v = 0;
+    size_t i = begin;
+
+    while (i < end) {
+        char c = m->data[i];
+        if (c < '0' || c > '9') break;
+        v = v * 10 + (unsigned int)(c - '0');
+        i++;
+    }
+
+    return (i == begin) ? 0xFFFFFFFFU : v;
+}
+
+/* 首行首字符不是数字即视为表头，按列名决定每列含义 */
+static void udb_parse_header(udb_map_t* m)
+{
+    static const char* names[7] = {
+        "RADIO_ID", "CALLSIGN", "FIRST_NAME", "LAST_NAME", "CITY", "STATE", "COUNTRY"
+    };
+    size_t end, i;
+    int c;
+
+    for (c = 0; c < 16; c++) m->keyOf[c] = (c < 7) ? c : -1;
+
+    if (m->size == 0) return;
+    end = udb_line_end(m, 0);
+    if (udb_parse_id(m, 0, end) != 0xFFFFFFFFU) return;
+
+    m->hasHeader = 1;
+    for (c = 0; c < 16; c++) m->keyOf[c] = -1;
+
+    i = 0;
+    c = 0;
+    while (i <= end && c < 16) {
+        size_t j = i;
+        while (j < end && m->data[j] != ',' && m->data[j] != '\t') j++;
+        size_t n = j - i;
+        while (n > 0 && (m->data[i + n - 1] == '\r' || m->data[i + n - 1] == ' ')) n--;
+        for (int k = 0; k < 7; k++) {
+            if (strlen(names[k]) == n && strncasecmp(m->data + i, names[k], n) == 0) {
+                m->keyOf[c] = k;
+                break;
+            }
+        }
+        c++;
+        i = j + 1;
+    }
+}
+
+static int udb_map_file(udb_map_t* m, const char* fname)
+{
+    struct stat st;
+    int fd;
+
+    udb_map_clear(m);
+    m->keyOf[0] = 0;
+    for (int c = 1; c < 16; c++) m->keyOf[c] = (c < 7) ? c : -1;
+
+    fd = open(fname, O_RDONLY);
+    if (fd < 0) return 0;
+
+    if (fstat(fd, &st) != 0 || st.st_size <= 0) {
+        close(fd);
+        return 0;
+    }
+
+    void* p = mmap(NULL, (size_t)st.st_size, PROT_READ, MAP_PRIVATE, fd, 0);
+    close(fd);
+    if (p == MAP_FAILED) return 0;
+
+    m->data = (char*)p;
+    m->size = (size_t)st.st_size;
+    udb_parse_header(m);
+
+    /* 校验有序性：顺序扫一遍，统计有效行并确认 ID 升序。
+       乱序时告警并退化为线性查找，避免二分返回错误结果。 */
+    size_t pos = m->hasHeader ? (udb_line_end(m, 0) + 1) : 0;
+    unsigned int prev = 0;
+    int first = 1;
+
+    m->sorted = 1;
+    m->rows = 0;
+
+    while (pos < m->size) {
+        size_t e = udb_line_end(m, pos);
+        unsigned int id = udb_parse_id(m, pos, e);
+
+        if (id != 0xFFFFFFFFU) {
+            if (!first && id < prev) m->sorted = 0;
+            prev = id;
+            first = 0;
+            m->rows++;
+        }
+
+        pos = e + 1;
+    }
+
+    return 1;
+}
+
+/* 按 ID 升序的库做零索引二分 */
+static int udb_find_id(const udb_map_t* m, unsigned int id, size_t* begin, size_t* end)
+{
+    size_t lo = 0, hi = m->size;
+
+    if (m->data == NULL || m->size == 0) return 0;
+
+    if (m->hasHeader) lo = udb_line_end(m, 0) + 1;
+
+    if (!m->sorted) {
+        while (lo < m->size) {
+            size_t e = udb_line_end(m, lo);
+            if (udb_parse_id(m, lo, e) == id) { *begin = lo; *end = e; return 1; }
+            lo = e + 1;
+        }
+        return 0;
+    }
+
+    while (lo < hi) {
+        size_t mid = lo + (hi - lo) / 2;
+        size_t b = udb_line_start(m, mid);
+        size_t e = udb_line_end(m, b);
+        unsigned int v = udb_parse_id(m, b, e);
+
+        if (v == 0xFFFFFFFFU) { lo = e + 1; continue; }
+        if (v == id) { *begin = b; *end = e; return 1; }
+        if (v < id) lo = e + 1;
+        else {
+            if (b <= lo) return 0;
+            hi = b;
+        }
+    }
+
+    return 0;
+}
+
+/* 取一行里属于字段 key 的那一列到 dst，最多 cap-1 字节 */
+static void udb_field(const udb_map_t* m, size_t begin, size_t end, int key, char* dst, size_t cap)
+{
+    int c = 0;
+    size_t i = begin;
+
+    dst[0] = 0;
+
+    while (i <= end) {
+        size_t j = i;
+        while (j < end && m->data[j] != ',' && m->data[j] != '\t') j++;
+
+        if (m->keyOf[c] == key) {
+            size_t n = j - i;
+            if (n >= cap) n = cap - 1;
+            while (n > 0 && (m->data[i + n - 1] == '\r' || m->data[i + n - 1] == ' ')) n--;
+            memcpy(dst, m->data + i, n);
+            dst[n] = 0;
+            return;
+        }
+
+        c++;
+        i = j + 1;
+    }
+}
+
+/* 把一行填进 users[] 的下一个槽，返回槽号 */
+static int udb_fill(const udb_map_t* m, size_t begin, size_t end)
+{
+    char buf[128];
+    int slot = userdb_slot;
+    user_t* u = &users[slot];
+
+    userdb_slot = (userdb_slot + 1) % USER_CACHE;
+
+    free(u->data1); free(u->data2); free(u->data3); free(u->data4); free(u->data5);
+    u->data1 = u->data2 = u->data3 = u->data4 = u->data5 = NULL;
+
+    udb_field(m, begin, end, 0, buf, sizeof(buf));
+    u->nr = (int)strtoul(buf, NULL, 10);
+
+    udb_field(m, begin, end, 1, buf, sizeof(buf));
+    u->data1 = strdup(buf);
+
+    /* 姓名由 FIRST_NAME + LAST_NAME 合成，与 MMDVMHost 的显示口径一致 */
+    char first[64], last[64], name[128];
+    udb_field(m, begin, end, 2, first, sizeof(first));
+    udb_field(m, begin, end, 3, last, sizeof(last));
+    if (strlen(last) > 0 && strlen(first) > 0)
+        snprintf(name, sizeof(name), "%s %s", first, last);
+    else if (strlen(first) > 0)
+        snprintf(name, sizeof(name), "%s", first);
+    else
+        snprintf(name, sizeof(name), "%s", last);
+    u->data2 = strdup(name);
+
+    udb_field(m, begin, end, 4, buf, sizeof(buf)); u->data3 = strdup(buf);
+    udb_field(m, begin, end, 5, buf, sizeof(buf)); u->data4 = strdup(buf);
+    udb_field(m, begin, end, 6, buf, sizeof(buf)); u->data5 = strdup(buf);
+
+    return slot;
+}
+
+/* 中文区号段：与 MMDVMHost 的 isCnId 保持一致 */
+static int udb_is_cn_id(unsigned int id)
+{
+    if (id >= 4600000U && id <= 4699999U) return 1;
+    if (id >= 8600000U && id <= 8699999U) return 1;
+    if (id >= 4540000U && id <= 4559999U) return 1;
+    if (id >= 1000000U && id <= 1009999U) return 1;
+    return 0;
+}
+
+/* 按 ID 查一条，命中返回 users[] 槽号，未命中 -1 */
+int userdb_lookup_id(unsigned int id)
+{
+    size_t b, e;
+
+    if (id == 0) return -1;
+
+    if (udb_is_cn_id(id) && userdb_cn.data != NULL) {
+        if (udb_find_id(&userdb_cn, id, &b, &e)) return udb_fill(&userdb_cn, b, e);
+    }
+
+    if (udb_find_id(&userdb_main, id, &b, &e)) return udb_fill(&userdb_main, b, e);
+
+    return -1;
+}
+
+/* 按呼号查一条：库按 ID 排序，呼号只能线性扫。
+   先查最近 32 条缓存，避免重复扫全库；再查中文库（详情更全），最后全球库。 */
+int userdb_lookup_call(const char* call)
+{
+    char buf[64];
+    int i;
+    size_t pos, e;
+
+    if (call == NULL || strlen(call) == 0) return -1;
+
+    for (i = 0; i < USER_CACHE; i++) {
+        if (users[i].data1 != NULL && strcasecmp(users[i].data1, call) == 0)
+            return i;
+    }
+
+    if (userdb_cn.data != NULL) {
+        pos = userdb_cn.hasHeader ? (udb_line_end(&userdb_cn, 0) + 1) : 0;
+        while (pos < userdb_cn.size) {
+            e = udb_line_end(&userdb_cn, pos);
+            udb_field(&userdb_cn, pos, e, 1, buf, sizeof(buf));
+            if (strcasecmp(buf, call) == 0) return udb_fill(&userdb_cn, pos, e);
+            pos = e + 1;
+        }
+    }
+
+    if (userdb_main.data != NULL) {
+        pos = 0;
+        while (pos < userdb_main.size) {
+            e = udb_line_end(&userdb_main, pos);
+            udb_field(&userdb_main, pos, e, 1, buf, sizeof(buf));
+            if (strcasecmp(buf, call) == 0) return udb_fill(&userdb_main, pos, e);
+            pos = e + 1;
+        }
+    }
+
+    return -1;
+}
 
 
 void getNetworkInterface(char* info) {
@@ -184,6 +517,7 @@ void initConfig(void) {
     strcpy(configFile2,"");
     strcpy(groupsFile,GROUPSFILE);
     strcpy(usersFile,USERSFILE);
+    strcpy(cnFile,CNFILE);
     strcpy(groupsFileSrc,GROUPSFILESRC);
     strcpy(usersFileSrc,USERSFILESRC);
 
@@ -389,6 +723,10 @@ int readConfig(int filenr) {
             }
             if (strcmp(key, "DMRidFile") == 0) {
                 strcpy(usersFile,value);
+                found++;
+            }
+            if (strcmp(key, "DMRidFileCN") == 0) {
+                strcpy(cnFile,value);
                 found++;
             }
             if (strcmp(key, "DMRidFileSrc") == 0) {
@@ -758,55 +1096,24 @@ int search_group(int nr, group_t a[], int m, int n)
 }
 
 
+/* 兼容上游调用签名：users/起始/结束参数已无用，实际查询走 mmap 二分 */
 int search_user_index_for_ID(int nr, user_t a[], int m, int n)
 {
-    writelog(LOG_DEBUG,"--- User search for ID %d (%d [%d] - %d [%d] )",nr,m,a[m].nr,n,a[n].nr);
-//    usleep(200000);
-    if (nr==0) return -1;
-    if (m>n) return -1;
-
-    if((n-m)<2) {
-        if(a[n].nr == nr) { return n; } else  return -1;
-    }
-
-    int middle=(m+n)/2;
-    if(a[middle].nr==nr)  return middle;
-    else
-    if(nr > a[middle].nr) return search_user_index_for_ID(nr, a, middle, n);
-    else
-    if(nr < a[middle].nr) return search_user_index_for_ID(nr, a, m, middle);
-
-    return -1;
+    (void)a; (void)m; (void)n;
+    return userdb_lookup_id((unsigned int)nr);
 }
 
 
 int search_user_array_for_CALL(char* call, user_call_idx_t a[], int m, int n)
 {
-    writelog(LOG_DEBUG,"--- User index search for call %s (%d [%s] - %d [%s] )",call,m,a[m].call,n,a[n].call);
-
-    if (strlen(call)==0) return -1;
-    if (m>n) return -1;
-
-    if((n-m)<2) {
-        if(strcmp(a[n].call,call)==0) { return n; } else  return -1;
-    }
-
-    int middle=(m+n)/2;
-    if(strcmp(a[middle].call,call)==0)  return middle;
-    else
-    if(strcmp(a[middle].call,call)<0) return search_user_array_for_CALL(call, a, middle, n);
-    else
-    if(strcmp(a[middle].call,call)>0) return search_user_array_for_CALL(call, a, m, middle);
-
-    return -1;
+    (void)a; (void)m; (void)n;
+    return userdb_lookup_call(call);
 }
 
 
 int search_user_index_for_CALL(char* call, user_call_idx_t a[], int m, int n){
-    int i;
-
-    i=search_user_array_for_CALL(call, a,  m,  n);
-    if (i>0) return usersCALL_IDX[i].nr; else return -1; //KE7FNS  Should return an error, not the first index in the table
+    (void)a; (void)m; (void)n;
+    return userdb_lookup_call(call);
 }
 
 
@@ -820,86 +1127,33 @@ void print_groups() {
 void print_users() {
     int i;
 
-    for (i=0; i<nmbr_users;i++)
+    for (i=0; i<USER_CACHE; i++) {
+        if (users[i].data1 == NULL) continue;
         printf("User %5d: %d = [%s][%s][%s][%s][%s]\n", i, users[i].nr, users[i].data1, users[i].data2, users[i].data3, users[i].data4, users[i].data5);
+    }
 }
 
 void print_call_id() {
     int i;
 
-    for (i=0; i<nmbr_users;i++)
-        printf("User %15s: %d\n", usersCALL_IDX[i].call, usersCALL_IDX[i].nr);
+    for (i=0; i<USER_CACHE; i++) {
+        if (users[i].data1 == NULL) continue;
+        printf("User %15s: %d\n", users[i].data1, users[i].nr);
+    }
 }
 
 
 
-
-
 int insert_user_call_idx(user_call_idx_t table[], int index, void *call, int nr){
-    char *m;
-
-    if (index>=MAXUSERS) {
-        writelog(LOG_ERR,"  Maximum of %d users reached. Not adding more users.",index);
-        return 0;
-    }
-
-    m = malloc(256);
-    if (m==NULL) return 0;
-    free(m);
-
-    table[index].nr = nr;
-
-    int size;
-    size=strlen(call)+1;
-    table[index].call = malloc(size);
-    memcpy(table[index].call,call,size);
-
-//	writelog(LOG_DEBUG,"Inserted call [%s] = index [%d]",table[index].call,table[index].nr);
-
+    (void)table; (void)index; (void)call; (void)nr;
     return 1;
 }
 
 
 int insert_user(user_t table[], int nr, void *new_data1, void *new_data2, void *new_data3, void *new_data4, void *new_data5)
 {
-    char *m;
-
-    if (nmbr_users>=MAXUSERS) {
-        writelog(LOG_ERR,"  Maximum of %d users reached. Not adding more users.",nmbr_users);
-        return 0;
-    }
-
-    m = malloc(1024);
-    if (m==NULL) return 0;
-    free(m);
-
-    table[nmbr_users].nr = nr;
-
-    int size;
-    size=strlen(new_data1)+1;
-    table[nmbr_users].data1 = malloc(size);
-    memcpy(table[nmbr_users].data1,new_data1,size);
-
-    size=strlen(new_data2)+1;
-    table[nmbr_users].data2 = malloc(size);
-    memcpy(table[nmbr_users].data2,new_data2,size);
-
-    size=strlen(new_data3)+1;
-    table[nmbr_users].data3 = malloc(size);
-    memcpy(table[nmbr_users].data3,new_data3,size);
-
-    size=strlen(new_data4)+1;
-    table[nmbr_users].data4 = malloc(size);
-    memcpy(table[nmbr_users].data4,new_data4,size);
-
-    size=strlen(new_data5)+1;
-    table[nmbr_users].data5 = malloc(size);
-    memcpy(table[nmbr_users].data5,new_data5,size);
-
-//printf("User index %5d: %d = [%s][%s][%s][%s][%s]\n", nmbr_users, table[nmbr_users].nr, table[nmbr_users].data1, table[nmbr_users].data2, table[nmbr_users].data3, table[nmbr_users].data4, table[nmbr_users].data5);
-
-    nmbr_users++;
-
+    (void)table; (void)nr; (void)new_data1; (void)new_data2;
+    (void)new_data3; (void)new_data4; (void)new_data5;
     return 1;
 }
 
@@ -932,10 +1186,8 @@ int insert_group(group_t table[], int nr, void *new_data){
 
 int cmpstringp( const void* a, const void* b)
 {
-     int int_a = * ( (int*) a );
-     int int_b = * ( (int*) b );
-
-     return strcmp(users[int_a].data1,users[int_b].data1);
+    (void)a; (void)b;
+    return 0;
 }
 
 
@@ -1042,8 +1294,8 @@ void updateDB(int age) {
     sprintf(text, "msg1.txt=\"%s\"",tmp);
     if (age<3000000) sendCommand(text);
 
-    strcpy(fname,datafiledir);
-    strcat(fname,usersFile);
+    if (usersFile[0]=='/') strcpy(fname,usersFile);
+    else { strcpy(fname,datafiledir); strcat(fname,usersFile); }
     ok=stat(fname, &attr);
     if (ok!=0) {
         sprintf(tmp," No Users file found");
@@ -1054,105 +1306,64 @@ void updateDB(int age) {
         sprintf(tmp," Users file : %s (%s old)",dt,unit);
         writelog(LOG_NOTICE,tmp);
     }
-    if (age>0)
-      if ((ok!=0)||(nu-attr.st_mtime>age)) {
-        if (strcmp(usersFileSrc,USERSFILESRC)!=0) writelog(LOG_NOTICE," Fetching users from %s",groupsFileSrc);
-        sprintf(cmd, "wget %s -O /tmp/users >/dev/null >/dev/null 2>&1 && touch /tmp/users && mv /tmp/users %s",usersFileSrc,fname);
-        ok=system(cmd);
-        if (ok!=0) {
-            sprintf(tmp," ERROR: Users file update failed (%d)",ok);
-            writelog(LOG_ERR,tmp);
-        } else {
-            sprintf(tmp," Users file downloaded");
-            writelog(LOG_NOTICE,tmp);
-        }
-    }
+    /* 呼号库由仪表盘的 mmdvm-ids-github-sync 统一维护（云端预合并、按 sha256
+       增量下载）。这里不再自行 wget radioid.net 的 17MB 原始库，否则会把
+       ids-world.csv 覆盖成另一套格式，MMDVMHost 与本程序都读错。 */
     sprintf(text, "msg2.txt=\"%s\"",tmp);
     if (age<3000000) sendCommand(text);
 }
 
 
-
-
 void readUserDB(void){
-#define BUFFER_SZ 100
     char fname[250];
-    char delimiters[3];
-    int i,nr;
-    char buffer[BUFFER_SZ];
-    char username[100];
-    char *key[10],*next,*bufP;
-    char *niks = "";
-
-    strcpy(fname,datafiledir);
-    strcat(fname,usersFile);
-    writelog(LOG_NOTICE,"  Reading users from %s",fname);
-    writelog(LOG_NOTICE,"   delimiter '%c'",userDBDelimiter);
-    writelog(LOG_NOTICE,"   DMRid in field %d",userDBId+1);
-    writelog(LOG_NOTICE,"   Call  in field %d",userDBCall+1);
-    if (userDBName>10) {
-        writelog(LOG_NOTICE,"   Name  in fields %d + %d",(userDBName/10),(userDBName%10));
-    } else {
-        writelog(LOG_NOTICE,"   Name  in field %d",userDBName);
-    }
-    writelog(LOG_NOTICE,"   Extra data in fields %d,%d and %d",userDBX1+1,userDBX2+1,userDBX3+1);
-
-    sprintf(delimiters,"%c\n",userDBDelimiter);
-    nmbr_users=0;
-
-    FILE* fp = fopen(fname, "rt");
-    if (fp == NULL) {
-        writelog(LOG_WARNING, " ERROR: Couldn't open the userDB file %s.",fname);
-        return;
-    }
-
-    insert_user(users, 0, "","","","","");
-
+    int i;
     struct timespec start, stop;
+
+    userdb_unmap();
+    nmbr_users = 0;
+    userdb_slot = 0;
+
+    for (i=0; i<USER_CACHE; i++) {
+        free(users[i].data1);
+        free(users[i].data2);
+        free(users[i].data3);
+        free(users[i].data4);
+        free(users[i].data5);
+        users[i].nr = 0;
+        users[i].data1 = users[i].data2 = users[i].data3 = users[i].data4 = users[i].data5 = NULL;
+    }
+
     clock_gettime(CLOCK_PROCESS_CPUTIME_ID, &start);
 
-    while (fgets(buffer, BUFFER_SZ, fp) != NULL) {
-        buffer[strlen(buffer)-1]=0;
-        sanitize(buffer);
-        bufP=&buffer[0];
-//    printf("Analysing %s\n",buffer);
-        for(i=0;i<10;i++)key[i]=niks;
-        next = strsep(&bufP, delimiters);
-        if (next == NULL) continue;
-        i=0;
-        while((i<10)&&(next != NULL))
-        {
-            key[i++]=next;
-            next = strsep(&bufP,delimiters);
-        }
-        nr=atoi(key[userDBId]);
-        if ( (nr>1000000)&&(nr<10000000)&&(strlen(key[userDBCall])>3) ) {
-            if (userDBName>10) { 
-                sprintf(username,"%s %s",key[(userDBName/10)-1],key[(userDBName%10)-1]); 
-            } else {
-                sprintf(username,"%s",key[userDBName-1]);
-            }
-//printf("%5d Pushing [%d] [%s] [%s] [%s] [%s]  [%s]\n",nmbr_users, nr,  key[userDBCall], username, key[userDBX1], key[userDBX2], key[userDBX3]);fflush(NULL);
-//usleep(100000);
-            if (insert_user(users, nr, key[userDBCall], username, key[userDBX1], key[userDBX2], key[userDBX3])==0) break;
-        }
-//            else printf("   Not inserting [%d][%s]\n",nr,key[userDBCall]);
-
+    /* DMRidFile / DMRidFileCN 可以是绝对路径（默认指向 /etc/mmdvm/ 下的
+       共享库），也可以只写文件名，此时相对 DataFilesPath */
+    if (usersFile[0]=='/') strcpy(fname,usersFile);
+    else { strcpy(fname,datafiledir); strcat(fname,usersFile); }
+    if (udb_map_file(&userdb_main, fname)) {
+        writelog(LOG_NOTICE,"  Mapped %u global IDs from %s (sorted=%d)",userdb_main.rows,fname,userdb_main.sorted);
+        if (!userdb_main.sorted)
+            writelog(LOG_WARNING,"  %s is not sorted by RADIO_ID, using linear search.",fname);
+        nmbr_users += (int)userdb_main.rows;
+    } else {
+        writelog(LOG_WARNING,"  ERROR: Couldn't map the global ID file %s.",fname);
     }
-    fclose(fp);
+
+    /* 中文库缺失不影响全球库使用，只丢掉姓名/城市/省份/国家 */
+    if (cnFile[0]=='/') strcpy(fname,cnFile);
+    else { strcpy(fname,datafiledir); strcat(fname,cnFile); }
+    if (udb_map_file(&userdb_cn, fname)) {
+        writelog(LOG_NOTICE,"  Mapped %u CN IDs from %s (sorted=%d)",userdb_cn.rows,fname,userdb_cn.sorted);
+        if (!userdb_cn.sorted)
+            writelog(LOG_WARNING,"  %s is not sorted by RADIO_ID, using linear search.",fname);
+        nmbr_users += (int)userdb_cn.rows;
+    } else {
+        writelog(LOG_NOTICE,"  No CN ID file %s, only global IDs available.",fname);
+    }
+
     clock_gettime(CLOCK_PROCESS_CPUTIME_ID, &stop);
     double result = (stop.tv_sec - start.tv_sec) * 1e3 + (stop.tv_nsec - start.tv_nsec) / 1e6;
-    writelog(LOG_NOTICE,"  Read %d users in %0.0f ms.",nmbr_users-1,result);
 
-    clock_gettime(CLOCK_PROCESS_CPUTIME_ID, &start);
-    int userindexes[MAXUSERS];
-    for (i=0;i<nmbr_users;i++) userindexes[i]=i;
-    qsort( userindexes, nmbr_users, sizeof(userindexes[0]), cmpstringp );
-    for (i=0;i<nmbr_users;i++){ insert_user_call_idx(usersCALL_IDX,i,users[userindexes[i]].data1, userindexes[i]); }
-
-    clock_gettime(CLOCK_PROCESS_CPUTIME_ID, &stop);
-    result = (stop.tv_sec - start.tv_sec) * 1e3 + (stop.tv_nsec - start.tv_nsec) / 1e6;
-    writelog(LOG_NOTICE,"  Sorted CALL table in %0.0f ms.",result);
+    writelog(LOG_NOTICE,"  Mapped %d users in %0.0f ms (no heap copy).",nmbr_users,result);
 }
 
 
@@ -1163,13 +1374,13 @@ void readUsersGroups(void) {
     for (i=nmbr_groups-1;i>=0;i--) {
         free(groups[i].name);
     }
-    for (i=nmbr_users-1;i>=0;i--) {
+    for (i=0; i<USER_CACHE; i++) {
         free(users[i].data1);
         free(users[i].data2);
         free(users[i].data3);
         free(users[i].data4);
         free(users[i].data5);
-        free(usersCALL_IDX[i].call);
+        users[i].data1 = users[i].data2 = users[i].data3 = users[i].data4 = users[i].data5 = NULL;
     }
 
     writelog(LOG_NOTICE,"Re-reading users and groups ...");
@@ -1263,12 +1474,17 @@ int sendTransparentData(int display,char* msg) {
 /* 把任意长度的屏幕数据切成 MMDVM 透传帧发出去。
    原来 sendTransparentData 用 strncpy 拷 95 字节，一帧只能带不到 95 字节，
    刷 .tft 时一个 4096 字节的数据块要拆 44 帧，且超过 95 字节的部分直接被丢掉。
-   这里按 128 字节（STM32 m_serial_buffer 上限）分片，每片单独成帧：
-     0x80 帧（串口直通）: 一帧对应屏幕串口上的原始字节，STM32 原样写 UART2；
-     0x90 帧（透明数据）: 仅用于 MMDVMHost 的 [Transparent Data] 通道，不用于刷屏。
-   刷屏走 0x80，因此不在尾部补 FF FF FF：FF FF FF 是 Nextion 指令结束符，
-   刷屏时每一块 4096 字节数据里不能夹带它，否则会提前结束接收。 */
-int sendScreenRaw(const unsigned char* data, int len) {
+   这里按 128 字节（STM32 m_serial_buffer 上限）分片，每片单独成帧。
+
+   ch 决定走哪条通道：
+     0x80 = 业务数据。MMDVMHost 的显示数据与刷屏数据都走它，STM32 常态原样写 UART2，
+            刷机态静默丢弃。
+     0x82 = 仪表盘通道。仪表盘推给屏幕的文本/指令走它，STM32 单独暂存，
+            按整条 Nextion 指令边界搬进 UART2，与 0x80 的数据互不覆盖。
+
+   两条通道都不在尾部补 FF FF FF：FF FF FF 是 Nextion 指令结束符，
+   由调用方自己带（sendCommand 会补），刷屏时每一块 4096 字节数据里更不能夹带它。 */
+int sendScreenRawCh(const unsigned char* data, int len, unsigned char ch) {
     int off = 0, chunk;
 
     if ((transparentIsEnabled == 0) || (display_TXsock < 1)) return 0;
@@ -1278,7 +1494,7 @@ int sendScreenRaw(const unsigned char* data, int len) {
         unsigned char frame[131];
         chunk = len - off;
         if (chunk > 128) chunk = 128;
-        frame[0] = 0x80;
+        frame[0] = ch;
         memcpy(&frame[1], data + off, chunk);
 
         if (sendto(display_TXsock, frame, chunk + 1, 0,
@@ -1289,6 +1505,11 @@ int sendScreenRaw(const unsigned char* data, int len) {
         off += chunk;
     }
     return 1;
+}
+
+
+int sendScreenRaw(const unsigned char* data, int len) {
+    return sendScreenRawCh(data, len, 0x80);
 }
 
 

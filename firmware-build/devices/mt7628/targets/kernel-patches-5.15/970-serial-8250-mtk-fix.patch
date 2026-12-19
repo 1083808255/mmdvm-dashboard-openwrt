@@ -1,0 +1,11 @@
+--- a/drivers/tty/serial/8250/Kconfig
++++ b/drivers/tty/serial/8250/Kconfig
+@@ -449,7 +449,7 @@
+ config SERIAL_8250_MT6577
+ 	tristate "Mediatek serial port support"
+ 	depends on SERIAL_8250
+-	depends on ARCH_MEDIATEK || COMPILE_TEST
++	depends on ARCH_MEDIATEK || COMPILE_TEST || RALINK
+ 	help
+ 	  If you have a Mediatek based board and want to use the
+ 	  serial port, say Y to this option. If unsure, say N.

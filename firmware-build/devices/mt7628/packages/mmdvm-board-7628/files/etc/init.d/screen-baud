@@ -1,0 +1,47 @@
+#!/bin/sh /etc/rc.common
+
+# 开机把 STM32 的 UART2（屏幕口）对齐到屏幕固件自身配置的波特率。
+#
+# 背景：串口屏的速率由 .tft 工程里 Program.s 的 baud= 决定，可能 9600、19200、
+# 115200 等；而 STM32 的 UART2 上电初值是 SERIAL_REPEATER_BAUD（115200）。
+# 屏幕若不是 115200，开机后两端就失配，屏幕对任何指令都不应答，表现为黑屏。
+# 刷写界面每次刷完会把当时选的屏幕波特率记到 /etc/mmdvm/screen-last.json，
+# 这里开机读出来，经 0x83 指令通道把 UART2 切到同一档。
+#
+# 必须在 NextionDriver(94) 与 MMDVMHost(95) 之前跑完：它们要独占 /dev/ttyS1，
+# 而且屏幕口速率没设对的话，它们起来也探不到屏幕。
+START=93
+STOP=12
+
+start() {
+	[ -x /usr/bin/mmdvm-screen ] || return 0
+
+	# 等 STM32 上电就绪：UART2 的 0x83 通道要等固件初始化完成才应答
+	sleep 2
+
+	baud=115200
+	# 优先用刷写器实测落盘的档位：它把 UART2 探测到屏幕真实速率后写进这个文件，
+	# 比用户在下拉框里选的更可靠（选的档位与 .tft 里 baud= 不一致时以实测为准）。
+	if [ -f /etc/mmdvm/screen-baud ]; then
+		v=$(sed -n 's/^[[:space:]]*\([0-9][0-9]*\)[[:space:]]*$/\1/p' /etc/mmdvm/screen-baud 2>/dev/null | head -n1)
+		[ -n "$v" ] && baud=$v
+	elif [ -f /etc/mmdvm/screen-last.json ]; then
+		# 极简 JSON 取值：本机没有 jq，用 sed 抠出 "sbaud": <数字>
+		v=$(sed -n 's/.*"sbaud"[[:space:]]*:[[:space:]]*\([0-9][0-9]*\).*/\1/p' /etc/mmdvm/screen-last.json 2>/dev/null | head -n1)
+		[ -n "$v" ] && baud=$v
+	fi
+
+	# MMDVMHost 起来前串口是空的；万一有残留进程占着，等它退出再设
+	i=0
+	while [ $i -lt 20 ]; do
+		/usr/bin/mmdvm-screen screenbaud "$baud" >/dev/null 2>&1 && {
+			logger -t screen-baud "UART2 set to $baud"
+			return 0
+		}
+		i=$((i + 1))
+		sleep 1
+	done
+
+	logger -t screen-baud "failed to set UART2 to $baud after $i tries"
+	return 0
+}

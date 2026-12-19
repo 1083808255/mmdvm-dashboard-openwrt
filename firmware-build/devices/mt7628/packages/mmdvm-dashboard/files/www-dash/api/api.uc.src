@@ -3,8 +3,11 @@
 let FS = require("fs");
 
 const INI_DIR = "/etc/mmdvm/";
-/* 呼号/地址库路径需在使用它们的 lookupSig() 之前定义：ucode 函数捕获的是定义时可见的词法值 */
-const ID_CACHE = "/etc/mmdvm/dashboard_ids.cache";
+/* 呼号/地址库路径需在使用它们的 lookupSig() 之前定义：ucode 函数捕获的是定义时可见的词法值。
+   全球库用 7 列的 ids-world.csv（替代原来只有 ID+呼号的 dashboard_ids.cache）：
+   境外呼号也能显示姓名/城市/国家，而不只是呼号。
+   文件按 RADIO_ID 数值升序、逗号分隔、首行表头，云端 merge-ids.sh 已强制校验。 */
+const ID_CACHE = "/etc/mmdvm/ids-world.csv";
 const CN_CSV  = "/etc/mmdvm/ids-cn.csv";
 const STATE   = "/etc/mmdvm/dashboard.json";
 /* 实时语音功能开关：{"enabled":true|false}，缺失时按机型取默认值 */
@@ -29,6 +32,11 @@ const LH_MAX_RECS = 300;   /* 最多保留的通联条数，超出淘汰最早�
 const LH_MAX_SEEN = 400;   /* 去重签名上限，需覆盖 LH_MAX_RECS 以免旧记录被重复入库 */
 const LH_GPS_TTL  = 1800;  /* 通联 GPS 图标最长保留 30 分钟 */
 const STATUS_CACHE = "/tmp/dashboard_status.cache";
+/* 停止原因推断缓存：MMDVMHost 未运行时才计算，20 秒内复用，避免停机状态
+   每 10 秒一次的状态轮询都去 fork logread 扫日志。 */
+const STOP_CACHE   = "/tmp/dashboard_stopreason.json";
+/* 内存保护守护（mmdvm-memguard）写的状态：分级、当前可用内存、被它停掉的服务 */
+const MEMGUARD_STATUS = "/tmp/mmdvm-memguard/status.json";
 /* 本次开机的版本常量：Host 版本、网关版本、热点板型号/固件。
    这三项只在 MMDVMHost 启动瞬间写一次启动横幅，随后被 D 级日志冲出 logread，
    日志按天滚动后当天文件里也没有，所以不能每次请求都去扫日志。
@@ -126,6 +134,18 @@ function qs() {
 		if (i < 0) { o[kv] = ""; continue; }
 		o[substr(kv, 0, i)] = substr(kv, i + 1);
 	}
+	return o;
+}
+/* 查询串里的值按 application/x-www-form-urlencoded 转义过。文件名只存原始转义串
+   （纯 ASCII，安全可存），前端显示时再 decodeURIComponent 还原中文。
+   这里把非可打印字符剔掉并限长，避免异常输入写进状态文件。 */
+function cleanFname(s) {
+	let t = sprintf("%s", s ?? ""), o = "";
+	for (let i = 0; i < length(t); i++) {
+		let c = substr(t, i, 1), n = ord(c);
+		if (n >= 0x20 && n <= 0x7e) o = o + c;
+	}
+	if (length(o) > 128) o = substr(o, 0, 128);
 	return o;
 }
 /* 请求体只读一次并缓存：鉴权守卫要先判断 act，后面的业务处理器还会再取一次 */
@@ -350,8 +370,16 @@ const MEMO = "/tmp/dashboard_memo.json";
    又要全量扫 4.66MB 的 cache 和 CSV，单核上要十几秒。缓存只在出现新 ID/呼号时
    追加写入，日常写 flash 次数很少。 */
 const LOOKUP_CACHE = "/root/dashboard_lookup.json";
+/* 反查缓存结构版本。改过库查找逻辑（如二分收尾修正）后必须递增，
+   让 lookupLoad() 走一次「只保留有结果项」的迁移，把旧版写下的空结果丢掉。
+   否则负缓存没有 TTL，修正后的代码也永远查不到那些曾被误记为空的记录。 */
+const LOOKUP_VER = "v2";
+/* 负缓存自愈：有呼号但地址为空、且条目超过 1 天的，重新查一次库。
+   地址是稳定事实，重复查只会命中；但早期二分收尾 bug 会把「库里有地址」
+   记成空，这条兜底让这类条目在一天内自动修正，不必等库文件更新。 */
+const LOOKUP_RETRY = 86400;
 function lookupSig() {
-	return fileSig(INI_DIR + "DMRIds.dat") + "|" + fileSig(CN_CSV) + "|" +
+	return LOOKUP_VER + "|" + fileSig(INI_DIR + "DMRIds.dat") + "|" + fileSig(CN_CSV) + "|" +
 	       fileSig(ID_CACHE);
 }
 /* 请求内复用：单次 /api/live 会依次走 idFor / resolveCalls / cnLookupCached，
@@ -492,7 +520,7 @@ function svcInfo(s) {
 const LOGPATH_CACHE = "/tmp/dashboard_logpath.json";
 /* 取最新的 n 份日志（新→旧）：文件名按日期递增，直接用 glob 排序，避免 fork ls */
 function newestLogs(prefix, n) {
-	let list = FS.glob("/var/log/mmdvm/" + prefix + "-*.log") ?? [];
+	let list = FS.glob("/root/log/mmdvm/" + prefix + "-*.log") ?? [];
 	sort(list);
 	let res = [];
 	for (let i = length(list) - 1; i >= 0 && length(res) < n; i--) push(res, list[i]);
@@ -515,11 +543,27 @@ function logFileFor(prefix) {
 /* 直连模式下 MMDVMHost 与 master 的连接状态。
    日志可能上百 KB/小时，登录事件常在文件前部，按增量读取：
    只解析上次记录偏移之后新增的内容，避免每次重复扫描整份日志 */
-/* 屏幕端口固定写 [Nextion] 段，V1.00 起不再支持其它屏幕类型 */
+/* 屏幕端口按屏幕类型落在不同段：[Nextion] / [OLED] / [HD44780]（地址） */
 function dispSectionFor(t) {
 	let s = trim(t ?? "");
 	if (s == "Nextion") return "Nextion";
+	if (s == "OLED" || s == "OLED Type3" || s == "OLED Type6") return "OLED";
+	if (s == "HD44780") return "HD44780";
 	return null;
+}
+/* MMDVMHost 的 [General] Display 只认 "OLED"，型号在 [OLED] Type（3=SSD1306、6=SH1106）。
+   前端沿用 main 分支习惯显示 "OLED Type3"/"OLED Type6"，这里把两者拼回去。
+   老版本固件写过 "OLED Type3" 这种非法值的，也一并归一成 "OLED"。 */
+function screenTypeOf(g, m) {
+	let d = trim(g.Display ?? "");
+	if (d == "OLED" || d == "OLED Type3" || d == "OLED Type6") {
+		let t = trim(((m["OLED"] ?? {}).Type) ?? "");
+		/* 前端只提供 3 / 6 两种；其它值（含空）一律按 3 处理，避免 select 匹配不到 */
+		if (t != "6") t = "3";
+		return "OLED Type" + t;
+	}
+	if (length(d)) return d;
+	return "None";
 }
 function directConnected(file) {
 	if (!length(file)) return false;
@@ -1164,6 +1208,24 @@ function parseQso(logfile) {
 			}
 			let ber = between(line, "BER: ", "%");
 			let rssi = between(line, "RSSI: ", "/");
+			/* 网络丢失：结束行里形如 "... 3.0 seconds, 10% packet loss, BER: 1.6%"，数值在 "packet loss" 之前 */
+			let loss = null;
+			let lpi = index(line, "packet loss");
+			if (lpi > 0) {
+				let lhead = trim(substr(line, 0, lpi));
+				let li = index(lhead, "%");
+				if (li > 0) {
+					let lpv = substr(lhead, 0, li);
+					let lstart = 0;
+					for (let k = length(lpv) - 1; k >= 0; k--) {
+						let ch = substr(lpv, k, 1);
+						if (ch >= "0" && ch <= "9") lstart = k;
+						else if (ch != ".") break;
+					}
+					let ltok = substr(lpv, lstart);
+					if (length(ltok)) loss = +ltok;
+				}
+			}
 			/* 日志偶发缺口会丢掉 voice header，pend 里的呼号可能是上一个通话残留的；
 			   结束行里带真实呼号（from XXX），不一致时以它为准，避免把通话记到别人头上 */
 			let ecall = between(line, "transmission from ", " to ");
@@ -1192,6 +1254,7 @@ function parseQso(logfile) {
 				slot: slot, ts: p.ts,
 				dur: dur,
 				ber: (ber != null) ? +ber : 0,
+				loss: loss,
 				rssi: (rssi != null) ? +rssi : null,
 				gps: (p.gps != null) ? p.gps : g2
 			});
@@ -1214,7 +1277,7 @@ function parseQso(logfile) {
 				push(recs, {
 					callsign: p.callsign, isId: p.isId, target: p.target, dir: p.dir,
 					slot: slot, ts: p.ts, dur: dur,
-					ber: (ber != null) ? +ber : 0, rssi: null,
+					ber: (ber != null) ? +ber : 0, loss: null, rssi: null,
 					gps: (p.gps != null) ? p.gps : null
 				});
 				delete pend[slot];
@@ -1282,11 +1345,16 @@ function sortedByCallH(f, size, target) {
 	}
 	/* 从 lo 前 4KB 起顺序找：同一呼号最多 70 个 ID（约 1KB），足够覆盖重复行 */
 	let start = (lo > 4096) ? lo - 4096 : 0;
+	/* 回看一个字节判断 start 是否落在行中间，避免「恰好对齐行首时误丢首行」 */
+	let skip = 0;
+	if (start > 0) {
+		f.seek(start - 1);
+		if ((f.read(1) ?? "") != "\n") skip = 1;
+	}
 	f.seek(start);
 	let buf = f.read((hi - start) + 512) ?? "";
 	if (!length(buf)) return null;
-	let skip = 0;
-	if (start > 0) { let nl = index(buf, "\n"); if (nl >= 0) skip = nl + 1; }
+	if (skip) { let nl = index(buf, "\n"); skip = (nl >= 0) ? nl + 1 : 0; }
 	let part = substr(buf, skip), arr = split(part, "\n");
 	for (let i = 0; i < length(arr); i++) {
 		let tab = index(arr[i], "\t");
@@ -1294,6 +1362,42 @@ function sortedByCallH(f, size, target) {
 		if (substr(arr[i], 0, tab) == target) return arr[i];
 	}
 	return null;
+}
+/* 单遍分块扫按 ID 升序的呼号库，把 want 里命中的呼号映射成 ID。
+   旧实现每次 fork 一次 awk 扫 4.66MB（单核约 10 秒），且要写两个临时文件；
+   这里在进程内按 64KB 分块读，命中即停，未命中时也只扫一遍。
+   同时兼容 TAB（DMRIds.dat）与逗号（ids-world.csv）两种分隔。
+   want 为 { 呼号: 1 }，返回 { 呼号: ID }。 */
+function tabScanCallsH(f, size, want) {
+	let res = {}, left = 0;
+	for (let k in want) left++;
+	if (!left) return res;
+	f.seek(0);
+	let carry = "", more = true;
+	while (more && left > 0) {
+		let buf = f.read(65536);
+		let eof = (buf == null || !length(buf));
+		let arr = split(carry + ((eof) ? "" : buf), "\n"), n = length(arr);
+		carry = "";
+		/* 末尾可能被 64KB 边界截断，留到下一轮拼接 */
+		if (!eof && n && length(arr[n - 1])) { carry = arr[n - 1]; n--; }
+		for (let i = 0; i < n; i++) {
+			let line = trim(arr[i]);
+			if (!length(line)) continue;
+			let c = index(line, "\t");
+			if (c < 0) c = index(line, ",");
+			if (c <= 0) c = index(line, " ");
+			if (c <= 0) continue;
+			let cs = trim(substr(line, c + 1));
+			/* 7 列库的呼号后面还跟着姓名等字段，只取到下一个分隔符为止 */
+			let e2 = index(cs, "\t");
+			if (e2 < 0) e2 = index(cs, ",");
+			if (e2 >= 0) cs = trim(substr(cs, 0, e2));
+			if (want[cs] != null) { res[cs] = trim(substr(line, 0, c)); delete want[cs]; left--; }
+		}
+		if (eof) more = false;
+	}
+	return res;
 }
 function idFor(calls) {
 	let res = {};
@@ -1357,30 +1461,22 @@ function idFor(calls) {
 		}
 	}
 	if (length(miss)) {
-		let pat = tmpPath("calls");
-		let s = "";
-		for (let cs in miss) s += cs + "\n";
-		FS.writefile(pat, s);
-		/* BusyBox 的 grep -F -f 对每个模式都全文件扫一遍（300 个呼号要 20 秒以上），
-		   改用 awk 一次扫描 + 哈希匹配。cache 为「ID<TAB>呼号」，个别版本空格分隔，默认 FS 两者都兼容。
-		   先扫 cache（32 万行），再扫镜像自带的 DMRIds.dat 补齐。 */
-		let remain = {}, nremain = 0;
-		for (let cs in miss) { remain[cs] = 1; nremain++; }
-		let prog = tmpPath("awk");
-		FS.writefile(prog, "NR==FNR{w[$0]=1;next} ($2 in w) { print $1 \"\\t\" $2 }\n");
-		for (let f in [ID_CACHE, INI_DIR + "DMRIds.dat"]) {
-			if (nremain == 0) break;
-			if (FS.stat(f) == null) continue;
-			for (let l in split(sh("awk -f " + sq(prog) + " " + sq(pat) + " " + sq(f) + " 2>/dev/null"), "\n")) {
-				let p = split(trim(l), "\t");
-				if (length(p) >= 2 && length(p[0]) && length(p[1]) && remain[p[1]] != null) {
-					res[p[1]] = p[0]; m[p[1]] = p[0];
-					delete remain[p[1]]; nremain--;
-				}
-			}
+		/* 最后兜底只扫镜像自带的 DMRIds.dat（3MB，TAB 两列）。
+		   不再扫全球库 ids-world.csv：它是 16.9MB 且按 ID 排序，按呼号扫要整库遍历，
+		   单核上要 60 秒以上，而它覆盖的呼号集合与 dashboard_ids_by_call 索引完全相同
+		   （两者都源自 radioid 全量导出），索引没命中的呼号扫它也不会有结果。 */
+		let remain = {};
+		for (let cs in miss) remain[cs] = 1;
+		for (let f in [INI_DIR + "DMRIds.dat"]) {
+			if (!length(remain)) break;
+			let st = FS.stat(f);
+			if (st == null || !((+st.size) > 0)) continue;
+			let fh = FS.open(f, "r");
+			if (fh == null) continue;
+			let got = tabScanCallsH(fh, +st.size, remain);
+			fh.close();
+			for (let cs in got) { res[cs] = got[cs]; m[cs] = got[cs]; }
 		}
-		sh("rm -f " + sq(prog));
-		sh("rm -f " + sq(pat));
 	}
 	if (hadMiss) {
 		/* 未命中也记下来，避免同一呼号反复扫描 */
@@ -1390,9 +1486,18 @@ function idFor(calls) {
 	}
 	return res;
 }
-/* 在「ID<TAB>呼号」且按 ID 升序的已打开文件里二分定位单个 ID，返回整行，找不到返回 null。
+/* 切一行库记录：全球库是逗号 7 列，DMRIds.dat 与旧 cache 是 TAB 分隔。
+   先试 TAB，没有 TAB 才按逗号切，两种格式共存时都能正确取列。 */
+function rowFields(line) {
+	let sep = (index(line, "\t") >= 0) ? "\t" : ",";
+	let p = split(line, sep);
+	for (let i = 0; i < length(p); i++) p[i] = trim(p[i]);
+	return p;
+}
+/* 在按 ID 升序的已打开文件里二分定位单个 ID，返回整行，找不到返回 null。
    7628 单核整库 awk 扫描 4.66MB 要 11 秒；二分每轮只读 2KB、只解析一行判断方向，
-   窗口缩到 4KB 后再顺序扫完，单个 ID 约 10ms。 */
+   窗口缩到 4KB 后再顺序扫完，单个 ID 约 10ms。
+   支持 TAB（DMRIds.dat）与逗号（ids-world.csv）两种分隔，按行首到首个分隔符取 ID。 */
 function sortedByIdH(f, size, target) {
 	let want = +target, lo = 0, hi = size, hit = null;
 	while (hi - lo > 4096) {
@@ -1410,30 +1515,40 @@ function sortedByIdH(f, size, target) {
 		if (S >= hi) break;
 		let rest = substr(buf, skip), nl2 = index(rest, "\n");
 		if (nl2 < 0) { lo = S; continue; }
-		let line = substr(rest, 0, nl2), tab = index(line, "\t");
-		let nid = (tab >= 0) ? +(substr(line, 0, tab)) : 0;
+		let line = substr(rest, 0, nl2), c = index(line, "\t");
+		if (c < 0) c = index(line, ",");
+		let nid = (c > 0) ? +(substr(line, 0, c)) : 0;
 		if (nid == want) { hit = line; break; }
 		if (nid < want) lo = S + nl2 + 1;
 		else hi = S;
 	}
 	if (hit == null) {
+		/* lo 在二分里只会推进到「某行行首」或 0，本身已对齐，绝不能像旧版那样
+		   无条件丢弃窗口首行——目标恰好是 lo 处那一行时会被跳过、永远查不到
+		   （实测 3150708 K0EG 就是这样丢的：lo=9080539 正是该行行首）。
+		   只有「2KB 段内没有任何换行」的超长行才会让 lo 落在行中间，
+		   所以先回看一个字节确认，确实在行中间才丢弃首行。 */
+		let off = 0;
+		if (lo > 0) {
+			f.seek(lo - 1);
+			if ((f.read(1) ?? "") != "\n") off = -1;
+		}
 		f.seek(lo);
 		let want2 = hi - lo + 512;
 		let buf = f.read(want2) ?? "";
-		let skip = 0;
-		if (lo > 0) { let nl = index(buf, "\n"); if (nl >= 0) skip = nl + 1; }
-		let part = substr(buf, skip), arr = split(part, "\n"), n = length(arr);
+		if (off < 0) { let nl = index(buf, "\n"); off = (nl >= 0) ? nl + 1 : 0; }
+		let part = substr(buf, off), arr = split(part, "\n"), n = length(arr);
 		/* 读满请求长度且末尾不是换行：最后一行可能被截断，丢弃（否则会拿半截 ID 比较） */
 		if (length(buf) == want2 && n && substr(part, length(part) - 1, 1) != "\n") n--;
 		for (let i = 0; i < n; i++) {
-			let tab = index(arr[i], "\t");
-			if (tab < 0) continue;
-			if (+(substr(arr[i], 0, tab)) == want) { hit = arr[i]; break; }
+			let c = index(arr[i], "\t");
+			if (c < 0) c = index(arr[i], ",");
+			if (c > 0 && +(substr(arr[i], 0, c)) == want) { hit = arr[i]; break; }
 		}
 	}
 	return hit;
 }
-/* ID→呼号：只读每日同步的 dashboard_ids.cache，运行时不再联网查询；
+/* ID→呼号：只读每日同步的 ids-world.csv，运行时不再联网查询；
    文件里没有的直接放弃，界面只显示 ID */
 function resolveCalls(idlist) {
 	let res = {}, c = lookupLoad(), miss = [];
@@ -1444,8 +1559,8 @@ function resolveCalls(idlist) {
 		else push(miss, id);
 	}
 	if (!length(miss)) return res;
-	/* cache 与镜像自带的 DMRIds.dat 优先（同样按 ID 升序，可二分）。
-	   刚刷机、全球库还没同步完时 cache 不存在，靠 DMRIds.dat 也能显示呼号。 */
+	/* 全球库与镜像自带的 DMRIds.dat 优先（同样按 ID 升序，可二分）。
+	   刚刷机、全球库还没同步完时 ids-world.csv 不存在，靠 DMRIds.dat 也能显示呼号。 */
 	let dbs = [];
 	for (let f in [ID_CACHE, INI_DIR + "DMRIds.dat"]) {
 		let st = FS.stat(f);
@@ -1457,7 +1572,8 @@ function resolveCalls(idlist) {
 		for (let db in dbs) {
 			let line = sortedByIdH(db.f, db.size, id);
 			if (line == null) continue;
-			let p = split(line, "\t");
+			/* 全球库是逗号 7 列（第 2 列呼号），DMRIds.dat 是 TAB 两列，用 rowFields 统一切 */
+			let p = rowFields(line);
 			if (length(p) >= 2 && p[1] != "-" && length(p[1])) { res[id] = p[1]; break; }
 		}
 	}
@@ -1465,7 +1581,7 @@ function resolveCalls(idlist) {
 	let now = time();
 	for (let id in miss) {
 		c.m["R|" + id] = { t: now, call: res[id] ?? "" };
-		/* 顺带记下反查关系，idFor() 后续查「呼号→ID」时可直接命中，不必扫 4.66MB cache */
+		/* 顺带记下反查关系，idFor() 后续查「呼号→ID」时可直接命中，不必再扫全球库 */
 		if (length(res[id] ?? "")) c.m["C|" + res[id]] = { t: now, id: id };
 	}
 	lookupSave(c);
@@ -1480,18 +1596,173 @@ function fmtAddr(state, city, remark) {
 	if (length(c) && c != a && c != b) s += (length(s) ? " " : "") + c;
 	return s;
 }
-/* 一次扫描指定 CSV 库，同时得到 ID→呼号、ID→地址、呼号→地址
-   stateCol/cityCol/remarkCol 为 1-based 列索引，不同数据源字段位置不同 */
+/* ---------- CSV 直查：ucode 内 seek 分段读，不 fork、不整份读进堆 ----------
+   ids-cn.csv 格式 ID,CALLSIGN,FIRST_NAME,LAST_NAME,CITY,STATE,COUNTRY，首行表头，
+   首列按数值升序（云端构建时 sort -t, -k1 -n 保证）。
+   旧实现 fork awk 扫全表：单核一次约 1 秒，每个新 ID 都要重扫一遍。
+   改为 seek 二分后单条约 10ms，每次只按需读几 KB；库文件本身由 page cache
+   与 MMDVMHost、NextionDriver 共享同一份物理页，不再各读一份进堆。 */
+
+/* 分块顺序扫 CSV，取第 col 列（1 起）等于 want 的整行；找不到返回 null。
+   col=1 按 ID，col=2 按呼号。首列未排序时用它兜底。 */
+function csvScanH(f, size, want, col) {
+	f.seek(0);
+	let carry = "", more = true;
+	while (more) {
+		let buf = f.read(65536);
+		let eof = (buf == null || !length(buf));
+		let arr = split(carry + ((eof) ? "" : buf), "\n"), n = length(arr);
+		carry = "";
+		/* 末尾那段可能被 64KB 边界截断，留到下一轮拼接 */
+		if (!eof && n && length(arr[n - 1])) { carry = arr[n - 1]; n--; }
+		for (let i = 0; i < n; i++) {
+			let c1 = index(arr[i], ",");
+			if (c1 < 0) continue;
+			if (col == 1) { if (substr(arr[i], 0, c1) == want) return arr[i]; }
+			else {
+				let rest = substr(arr[i], c1 + 1), c2 = index(rest, ",");
+				if (((c2 < 0) ? rest : substr(rest, 0, c2)) == want) return arr[i];
+			}
+		}
+		if (eof) more = false;
+	}
+	return null;
+}
+/* 校验首列是否数值升序（跳过表头与空行）。乱序返回 0，
+   调用方退回线性查找，避免二分给出错误结果。
+   小文件（≤2MB，如 ids-cn.csv）整库扫一遍；大文件（ids-world.csv 16.9MB）
+   改用等距抽样：单核 ucode 整库扫 16.9MB 要 170 秒，会把接口卡死。
+   抽样只比对采样点处的单调性，能挡住「整体乱序」这类真实故障；
+   逐行乱序由云端 merge-ids.sh 的 check_sorted() 在发布前强制拦截，
+   设备端只做兜底，不会静默给出错误结果。 */
+const SORT_SCAN_MAX = 2097152;
+const SORT_SAMPLES  = 32;
+const SORT_CHUNK    = 2048;
+function csvSortedH(f, size) {
+	if (size > SORT_SCAN_MAX) {
+		/* 抽样：从 1/SAMPLES 到 (SAMPLES-1)/SAMPLES 处各取一小段，
+		   比较段内首行与上一段末行的 ID，任一处回退即判乱序。 */
+		let prev = 0, first = true;
+		for (let k = 1; k < SORT_SAMPLES; k++) {
+			let pos = int(size * k / SORT_SAMPLES);
+			f.seek(pos);
+			let buf = f.read(SORT_CHUNK) ?? "";
+			if (!length(buf)) continue;
+			let arr = split(buf, "\n"), ids = [];
+			/* 首行可能从行中间开始，丢弃；末行可能被截断，也丢弃 */
+			for (let i = 1; i < length(arr) - 1; i++) {
+				let c = index(arr[i], ",");
+				if (c <= 0) continue;
+				let v = +(substr(arr[i], 0, c));
+				if (v > 0) push(ids, v);
+			}
+			if (!length(ids)) continue;
+			/* 段内必须自身有序 */
+			for (let i = 1; i < length(ids); i++) if (ids[i] < ids[i - 1]) return 0;
+			/* 段间：本段首值不能小于上一段末值 */
+			if (!first && ids[0] < prev) return 0;
+			prev = ids[length(ids) - 1];
+			first = false;
+		}
+		return 1;
+	}
+	f.seek(0);
+	let carry = "", prev = 0, first = true, more = true;
+	while (more) {
+		let buf = f.read(65536);
+		let eof = (buf == null || !length(buf));
+		let arr = split(carry + ((eof) ? "" : buf), "\n"), n = length(arr);
+		carry = "";
+		if (!eof && n && length(arr[n - 1])) { carry = arr[n - 1]; n--; }
+		for (let i = 0; i < n; i++) {
+			let c = index(arr[i], ",");
+			if (c <= 0) continue;
+			let v = +(substr(arr[i], 0, c));
+			if (!(v > 0)) continue;
+			if (!first && v < prev) return 0;
+			prev = v; first = false;
+		}
+		if (eof) more = false;
+	}
+	return 1;
+}
+/* 请求内复用有序性结论：后台补查一轮最多 8 次查询，不必每次都扫一遍 1MB */
+let CSV_SORT = null;
+function csvSortedCached(f, path, st) {
+	let sig = path + "|" + (st.size ?? 0) + "|" + (st.mtime ?? 0);
+	if (CSV_SORT != null && CSV_SORT.sig == sig) return CSV_SORT.v;
+	let v = csvSortedH(f, +st.size);
+	CSV_SORT = { sig: sig, v: v };
+	return v;
+}
+/* 在按 ID 升序的 CSV 里二分定位，返回整行；找不到返回 null。
+   每轮只读 2KB，窗口缩到 4KB 后再顺序扫完。 */
+function csvByIdH(f, size, want) {
+	let lo = 0, hi = size, hit = null;
+	while (hi - lo > 4096) {
+		let mid = int((lo + hi) / 2);
+		f.seek(mid);
+		let buf = f.read(2048) ?? "";
+		if (!length(buf)) break;
+		let skip = 0;
+		if (mid > 0) {
+			let nl = index(buf, "\n");
+			if (nl < 0) { lo = mid + length(buf); continue; }
+			skip = nl + 1;   /* 对齐到行首，丢掉从行中间开始的那半行 */
+		}
+		let S = mid + skip;
+		if (S >= hi) break;
+		let rest = substr(buf, skip), nl2 = index(rest, "\n");
+		if (nl2 < 0) { lo = S; continue; }
+		let line = substr(rest, 0, nl2), c = index(line, ",");
+		let nid = (c > 0) ? +(substr(line, 0, c)) : 0;
+		if (nid == want) { hit = line; break; }
+		if (nid < want) lo = S + nl2 + 1;
+		else hi = S;
+	}
+	if (hit == null) {
+		/* 与 sortedByIdH 同因同修：lo 已对齐到行首，旧版无条件丢首行会漏掉
+		   「目标正好在 lo 处」的记录（K0EG/3150708 实测丢过）。 */
+		let off = 0;
+		if (lo > 0) {
+			f.seek(lo - 1);
+			if ((f.read(1) ?? "") != "\n") off = -1;
+		}
+		f.seek(lo);
+		let want2 = hi - lo + 512;
+		let buf = f.read(want2) ?? "";
+		if (off < 0) { let nl = index(buf, "\n"); off = (nl >= 0) ? nl + 1 : 0; }
+		let part = substr(buf, off), arr = split(part, "\n"), n = length(arr);
+		/* 读满请求长度且末尾不是换行：最后一行可能被截断，丢弃 */
+		if (length(buf) == want2 && n && substr(part, length(part) - 1, 1) != "\n") n--;
+		for (let i = 0; i < n; i++) {
+			let c = index(arr[i], ",");
+			if (c > 0 && +(substr(arr[i], 0, c)) == want) { hit = arr[i]; break; }
+		}
+	}
+	return hit;
+}
+/* 按列下标取一行里的呼号与地址，列号 1 起 */
+function csvRow(line, stateCol, cityCol, remarkCol) {
+	let p = split(line, ","), n = length(p);
+	for (let i = 0; i < n; i++) p[i] = trim(p[i]);
+	let g = (i) => ((i > 0 && n >= i) ? p[i - 1] : "");
+	return { id: g(1), call: g(2), addr: fmtAddr(g(stateCol), g(cityCol), g(remarkCol)) };
+}
+/* 一次查一批 ID 与呼号，同时得到 ID→呼号、ID→地址、呼号→地址、呼号→ID。
+   stateCol/cityCol/remarkCol 为 1 起的列号，不同数据源字段位置不同 */
 function csvLookup(csvPath, idlist, clist, stateCol, cityCol, remarkCol) {
 	let out = { call: {}, addrId: {}, addrCall: {}, call2id: {} };
 	if (!length(idlist) && !length(clist)) return out;
-	/* 先按单个键查持久缓存：同一批 ID/呼号反复出现时不再 awk 整份 CSV */
-	let c = lookupLoad(), mid = [], mc = [], e;
+	/* 先按单个键查持久缓存：同一批 ID/呼号反复出现时不再扫库 */
+	let c = lookupLoad(), mid = [], mc = [], e, now0 = time();
 	for (let id in idlist) {
 		e = c.m["I|" + csvPath + "|" + id];
 		if (e != null) {
 			if (length(e.call ?? "")) { out.call[id] = e.call; out.call2id[e.call] = id; }
 			if (length(e.addr ?? "")) out.addrId[id] = e.addr;
+			/* 有呼号却没地址：可能是旧版二分收尾 bug 记下的空结果，过期后重查 */
+			if (!length(e.addr ?? "") && now0 - (e.t ?? 0) > LOOKUP_RETRY) push(mid, id);
 		} else push(mid, id);
 	}
 	for (let call in clist) {
@@ -1499,74 +1770,72 @@ function csvLookup(csvPath, idlist, clist, stateCol, cityCol, remarkCol) {
 		if (e != null) {
 			if (length(e.id ?? "")) { out.call2id[call] = e.id; out.call[e.id] = call; }
 			if (length(e.addr ?? "")) out.addrCall[call] = e.addr;
+			if (!length(e.addr ?? "") && now0 - (e.t ?? 0) > LOOKUP_RETRY) push(mc, call);
 		} else push(mc, call);
 	}
 	if (!length(mid) && !length(mc)) return out;
 	let fst = FS.stat(csvPath);
 	if (fst == null || !(fst.size > 0)) return out;
-	let ip = tmpPath("csvids"), cp = tmpPath("csvcalls");
-	let files = "";
-	if (length(mid)) {
-		let s = "";
-		for (let id in mid) s += id + "\n";
-		FS.writefile(ip, s);
-		files += sq(ip) + " ";
-	}
-	if (length(mc)) {
-		let s = "";
-		for (let call in mc) s += call + "\n";
-		FS.writefile(cp, s);
-		files += sq(cp) + " ";
-	}
-	let cmd = "awk -F, -v ip=" + sq(ip) + " -v cp=" + sq(cp) +
-	          " -v sc=" + stateCol + " -v cc=" + cityCol + " -v rc=" + remarkCol + " " +
-	          "'FILENAME==ip{ids[$0]=1;next} FILENAME==cp{calls[$0]=1;next} " +
-	          "{ rm=(rc>0)?$rc:\"\"; " +
-	          "  if (($1 in ids) && !($1 in seen)) { seen[$1]=1; printf \"C\\t%s\\t%s\\n\",$1,$2; printf \"D\\t%s\\t%s\\n\",$2,$1; printf \"A\\t%s\\t%s\\t%s\\t%s\\n\",$1,$sc,$cc,rm } " +
-	          "  if (($2 in calls) && !($2 in bseen)) { bseen[$2]=1; printf \"D\\t%s\\t%s\\n\",$2,$1; printf \"B\\t%s\\t%s\\t%s\\t%s\\n\",$2,$sc,$cc,rm } }' " +
-	          files + csvPath + " 2>/dev/null";
-	let idInfo = {}, callInfo = {};
-	for (let l in split(sh(cmd), "\n")) {
-		let p = split(l, "\t");
-		for (let i = 0; i < length(p); i++) p[i] = trim(p[i]);
-		if (p[0] == "C" && length(p) >= 3) {
-			out.call[p[1]] = p[2];
-			if (idInfo[p[1]] == null) idInfo[p[1]] = { call: "", addr: "" };
-			idInfo[p[1]].call = p[2];
-		} else if (p[0] == "D" && length(p) >= 3) {
-			out.call2id[p[1]] = p[2];
-			if (idInfo[p[2]] == null) idInfo[p[2]] = { call: "", addr: "" };
-			if (!length(idInfo[p[2]].call)) idInfo[p[2]].call = p[1];
-			if (callInfo[p[1]] == null) callInfo[p[1]] = { id: "", addr: "" };
-			if (!length(callInfo[p[1]].id)) callInfo[p[1]].id = p[2];
-		} else if (p[0] == "A" && length(p) >= 5) {
-			let a = fmtAddr(p[2], p[3], p[4]);
-			out.addrId[p[1]] = a;
-			if (idInfo[p[1]] == null) idInfo[p[1]] = { call: "", addr: "" };
-			idInfo[p[1]].addr = a;
-		} else if (p[0] == "B" && length(p) >= 5) {
-			let a = fmtAddr(p[2], p[3], p[4]);
-			out.addrCall[p[1]] = a;
-			if (callInfo[p[1]] == null) callInfo[p[1]] = { id: "", addr: "" };
-			callInfo[p[1]].addr = a;
-		}
-	}
-	let now = time();
+	let fh = FS.open(csvPath, "r");
+	if (fh == null) return out;
+	let size = +fst.size, sorted = csvSortedCached(fh, csvPath, fst);
+	let idInfo = {}, callInfo = {}, line, v;
 	for (let id in mid) {
-		let v = idInfo[id] ?? { call: "", addr: "" };
-		c.m["I|" + csvPath + "|" + id] = { t: now, call: v.call, addr: v.addr };
+		line = (sorted) ? csvByIdH(fh, size, +id) : csvScanH(fh, size, id, 1);
+		if (line == null) { idInfo[id] = { call: "", addr: "" }; continue; }
+		v = csvRow(line, stateCol, cityCol, remarkCol);
+		out.call[id] = v.call;
+		out.addrId[id] = v.addr;
+		if (length(v.call)) out.call2id[v.call] = id;
+		idInfo[id] = { call: v.call, addr: v.addr };
 	}
 	for (let call in mc) {
-		let v = callInfo[call] ?? { id: "", addr: "" };
-		c.m["C|" + csvPath + "|" + call] = { t: now, id: v.id, addr: v.addr };
+		line = csvScanH(fh, size, call, 2);
+		if (line == null) { callInfo[call] = { id: "", addr: "" }; continue; }
+		v = csvRow(line, stateCol, cityCol, remarkCol);
+		out.call2id[call] = v.id;
+		out.addrCall[call] = v.addr;
+		if (length(v.id)) out.call[v.id] = call;
+		callInfo[call] = { id: v.id, addr: v.addr };
+	}
+	fh.close();
+	let now = time();
+	for (let id in mid) {
+		let w = idInfo[id] ?? { call: "", addr: "" };
+		c.m["I|" + csvPath + "|" + id] = { t: now, call: w.call, addr: w.addr };
+	}
+	for (let call in mc) {
+		let w = callInfo[call] ?? { id: "", addr: "" };
+		c.m["C|" + csvPath + "|" + call] = { t: now, id: w.id, addr: w.addr };
 	}
 	lookupSave(c);
-	sh("rm -f " + sq(ip) + " " + sq(cp));
 	return out;
 }
 /* 中文库 ids-cn.csv 格式: ID,CALLSIGN,FIRST_NAME,LAST_NAME,CITY,STATE,COUNTRY
    → STATE=6,CITY=5,无 REMARKS；已按 BH4GYL > ESI > radiowo 合并 */
 function cnLookup(idlist, clist) { return csvLookup(CN_CSV, idlist, clist, 6, 5, 0); }
+/* 全球库 ids-world.csv 与中文库列结构完全相同（RADIO_ID,CALLSIGN,FIRST_NAME,
+   LAST_NAME,CITY,STATE,COUNTRY），因此列号一致。境外呼号的城市/国家只有这里才有：
+   ids-cn.csv 只覆盖中国呼号，原先 dashboard_ids.cache 又只有 ID+呼号两列，
+   所以换成 world 库后必须单独查一次，否则界面 addr 恒为空。 */
+function worldLookup(idlist) { return csvLookup(ID_CACHE, idlist, [], 6, 5, 0); }
+
+/* 只读缓存的全球库版本，与 cnLookupCached 同构：命中就用，未命中只登记给后台。
+   全球库 16.9MB，实时帧里逐条二分虽只要 10ms 量级，但一屏几十条叠加仍会拖慢接口，
+   沿用「先显示 ID、后台补齐」的策略。 */
+function worldLookupCached(idlist) {
+	let out = { call: {}, addrId: {}, addrCall: {}, call2id: {} };
+	let missIds = [];
+	if (!length(idlist)) return { out: out, missIds: missIds };
+	let c = lookupLoad(), e;
+	for (let id in idlist) {
+		e = c.m["I|" + ID_CACHE + "|" + id];
+		if (e == null) { push(missIds, id); continue; }
+		if (length(e.call ?? "")) { out.call[id] = e.call; out.call2id[e.call] = id; }
+		if (length(e.addr ?? "")) out.addrId[id] = e.addr;
+	}
+	return { out: out, missIds: missIds };
+}
 
 /* 只读缓存的版本：实时帧用它，命中就用，未命中只登记给后台，绝不在此 fork awk 扫库。
    返回 { out: csvLookup 同构结果, missIds: [], missCalls: [] } */
@@ -1649,6 +1918,9 @@ function cmdCnJob() {
 		let calls = (type(j.calls) == "array") ? j.calls : [];
 		if (!length(ids) && !length(calls)) break;
 		cnLookup(ids, calls);
+		/* 境外 ID 的城市/国家来自 ids-world.csv，与中文库同一份缓存结构，
+		   这里一并补查；中文 ID 在世界库里也有记录，多查一次只是命中缓存。 */
+		if (length(ids)) worldLookup(ids);
 		n++;
 	}
 }
@@ -1693,6 +1965,80 @@ function scanSerialPorts() {
 	sort(res);
 	return res;
 }
+/* MMDVMHost 未运行时的停止原因推断。数据来源按可信度排序：
+   1. uci 配置与 ini 是否存在——init 脚本在这些情况下直接 return，进程根本没被拉起；
+   2. procd 的崩溃循环告警（respawn 3600 5 5 用尽后 procd 放弃拉起，只写 logread）；
+   3. 日志里最后一次 “is starting” 之后出现的致命错误或正常退出文案。
+   结果缓存 20 秒：停机时状态轮询每 10 秒一次，不能每次都 fork logread。 */
+function stopReasonOf(mlog) {
+	let now = time(), c = null;
+	try { c = json(FS.readfile(STOP_CACHE) ?? ""); } catch (e) { c = null; }
+	if (type(c) == "object" && c != null && length(c.reason ?? "") && now - (+c.t || 0) <= 20)
+		return { reason: c.reason, detail: c.detail ?? "" };
+	let reason = "", detail = "";
+	if (trim(uciOpt("mmdvmhost", "main", "enabled")) == "0") {
+		reason = "服务已禁用";
+		detail = "系统服务里 MMDVMHost 处于关闭状态";
+	} else if (FS.stat(INI_DIR + "MMDVM.ini") == null) {
+		reason = "配置文件缺失";
+		detail = INI_DIR + "MMDVM.ini 不存在";
+	} else {
+		let g = iniCached(INI_DIR + "MMDVM.ini")["General"] ?? {};
+		let cs = trim(g.Callsign ?? ""), id = trim(g.Id ?? "");
+		if (!length(cs) || uc(cs) == "N0CALL" || !length(id) || id == "0" || id == "1234567") {
+			reason = "呼号或 DMR ID 未配置";
+			detail = "填好呼号与 DMR ID 后会自动启动";
+		}
+	}
+	/* logread 里才有 procd 的崩溃循环告警，以及部分只写 stderr、不进日志文件的致命错误。
+	   只能 grep mmdvmhost 一个词：procd 的告警行形如
+	     Instance mmdvmhost::instance1 s in a crash loop 6 crashes, ...
+	   服务名就在行内，不需要额外匹配 “crash loop”。反过来把 “crash loop” 也写进
+	   或条件会把别的服务（实测是 air780e-monitor）的崩溃循环误报成 MMDVMHost 的。 */
+	let lg = length(reason) ? "" : sh("logread 2>/dev/null | grep -ai 'mmdvmhost' | tail -60");
+	if (!length(reason)) {
+		let all = (mlog ?? "") + "\n" + lg;
+		/* 只看最后一次启动之后的内容：更早的退出或错误已经被后面的启动覆盖 */
+		let segs = split(all, "is starting");
+		let after = (length(segs) > 1) ? segs[length(segs) - 1] : all;
+		let has = (k) => index(after, k) >= 0;
+		if (index(lg, "in a crash loop") >= 0) {
+			reason = "崩溃重启次数超限";
+			detail = "procd 已放弃自动拉起，需排查日志后手动启动";
+		} else if (has("Unable to read the firmware version after six attempts")) {
+			reason = "射频板无响应";
+			detail = "连续六次读不到固件版本，检查排线与调制解调器供电";
+		} else if (has("cannot read the .ini file")) {
+			reason = "配置文件无法读取";
+			detail = "MMDVM.ini 内容或权限异常";
+		} else if (has("Could not get the mmdvm user") || has("Could not set mmdvm GID") || has("Could not set mmdvm UID")) {
+			reason = "运行用户不可用";
+			detail = "系统缺少 mmdvm 用户，或无法切换到该身份";
+		} else if (has("unable to open the log file")) {
+			reason = "日志文件无法打开";
+			detail = "检查 /root/log/mmdvm 的权限与剩余空间";
+		} else if (has("It's possible to regain root")) {
+			reason = "权限降级失败";
+			detail = "以 root 启动后未能切回 mmdvm 用户";
+		} else if (has("Error when reading from the modem") || has("Mode set to Error")) {
+			reason = "调制解调器通信失败";
+			detail = "读取调制解调器出错，检查串口与固件";
+		} else if (has("has stopped") || has("exited on receipt of")) {
+			reason = "已正常停止";
+			detail = has("SIGTERM") ? "收到 SIGTERM 退出（服务被停止或重启）"
+				: (has("SIGINT") ? "收到 SIGINT 退出" : "进程自行退出");
+		} else if (length(segs) > 1) {
+			reason = "进程已退出";
+			detail = "日志里没有明确的退出原因";
+		} else {
+			reason = "尚未启动";
+			detail = "开机后没有 MMDVMHost 运行记录";
+		}
+	}
+	try { writeCache(STOP_CACHE, { t: now, reason: reason, detail: detail }); } catch (e) {}
+	return { reason: reason, detail: detail };
+}
+
 function cmdStatus() {
 	let lf = logFileFor("MMDVM");
 	/* ?ping=1：页面手动刷新时强制做一次 ping 测试，并跳过短缓存 */
@@ -1849,6 +2195,8 @@ function cmdStatus() {
 		nets = [ { name: "未启用", connected: false, inactive: true, ping: null } ];
 		netAddr = {};
 	}
+	/* 停止原因：仅在未运行时推断，运行时留空 */
+	let stop = mmdvmRunning ? { reason: "", detail: "" } : stopReasonOf(mlog);
 	/* 各网络 ping 值：仅在已连接时测试；10 秒缓存（电脑版每 10 秒刷新一次） */
 	let pingNow = time(), pc = {}, pingChanged = false;
 	try { pc = json(FS.readfile(PING_CACHE) ?? "") ?? {}; } catch (e) { pc = {}; }
@@ -1933,14 +2281,27 @@ function cmdStatus() {
 	if (!length(ver)) ver = "MMDVMHost";
 
 
+	/* 内存保护守护的最新状态：只读它写的小 JSON，不重复采样内存 */
+	let guard = null;
+	try { guard = json(FS.readfile(MEMGUARD_STATUS) ?? ""); } catch (e) { guard = null; }
+	if (type(guard) != "object") guard = null;
 	let body = {
 		hostname: hostname(),
 		/* 静态 LAN 地址直接读 /etc/config/network；动态获取时保持原来的表现 */
 		ip: (function(){ let v = uciOpt("network", "lan", "ipaddr"); return length(v) ? v : trim(sh("uci get network.lan.ipaddr 2>/dev/null")); })(),
 		online: true,
 		networks: nets,
+		/* 内存保护：level 为 ok/warn/critical，stopped 是守护停掉的服务名 */
+		memguard: (guard == null) ? null : {
+			level: trim(sprintf("%s", guard.level ?? "ok")),
+			availKb: +guard.avail_kb || 0,
+			stopped: (type(guard.stopped) == "array") ? guard.stopped : []
+		},
 		mmdvm: {
 			running: mmdvmRunning,
+			/* 未运行时给出停止原因（含一句处置提示），运行时为空串 */
+			stopReason: stop.reason,
+			stopDetail: stop.detail,
 			mode: length(ml) ? ml : "—",
 			state: curState,
 			callsign: g.Callsign ?? "",
@@ -1956,6 +2317,23 @@ function cmdStatus() {
 			modemI2cAddr: mod.I2CAddress ?? "",
 			modemAddress: mod.ModemAddress ?? "",
 			modemPort: mod.ModemPort ?? "",
+			/* 屏幕类型/端口：端口按类型落在 [Nextion] / [OLED] 段；
+			   HD44780 / OLED 的地址分别存 ini 的 [HD44780] I2CAddress 与 uci 的 oled_i2c_addr；
+			   I2C 总线号存 uci 的 i2c_bus，可选总线来自 /dev/i2c-*。
+			   MMDVMHost 的 [General] Display 只认 "OLED"，具体型号在 [OLED] Type，
+			   所以前端看到的 OLED Type3/Type6 是 "OLED" + Type 拼出来的。 */
+			screenType: screenTypeOf(g, m),
+			screenPort: (function(){
+				let sec = dispSectionFor(g.Display);
+				return (sec == null) ? "" : ((m[sec] ?? {}).Port ?? "");
+			})(),
+			screenAddr: (function(){
+				if (g.Display == "HD44780") return (m["HD44780"] ?? {}).I2CAddress ?? "";
+				if (g.Display == "OLED") return uciOpt("mmdvmhost", "main", "oled_i2c_addr");
+				return "";
+			})(),
+			i2cBus: uciOpt("mmdvmhost", "main", "i2c_bus"),
+			i2cBuses: scanI2cBuses(),
 			rxFreq: +inf.RXFrequency || 0,
 			txFreq: +inf.TXFrequency || 0,
 			power: +inf.Power || 0,
@@ -1979,6 +2357,7 @@ function cmdStatus() {
 			dmrServerPassword: srvPass,
 			version: ver,
 			gwVersion: gwVer,
+			gwRunning: gwRunning,
 			modemType: modemType,
 			modemFirmware: modemFw
 		}
@@ -2324,7 +2703,7 @@ function lhRecPush(st, q, c2id) {
 		sig: lhRecSig(q),
 		call: q.callsign ?? "", isId: q.isId ? 1 : 0, id: id, tg: q.target ?? "",
 		dir: q.dir, slot: q.slot, tstr: q.ts ?? "", ts: ts, dur: +q.dur || 0,
-		ber: +q.ber || 0, rssi: (q.rssi == null) ? null : +q.rssi,
+		ber: +q.ber || 0, loss: (q.loss == null) ? null : +q.loss, rssi: (q.rssi == null) ? null : +q.rssi,
 		data: q.data ? 1 : 0, gps: null
 	};
 	/* 坐标有效期只有 30 分钟，过期的不入库，避免长期显示旧位置 */
@@ -2448,7 +2827,8 @@ function lhRowOf(r, ctx) {
 		slot: r.slot,
 		target: r.tg,
 		rssi: (r.dir == "TX" && r.rssi != null) ? sprintf("%d dBm", r.rssi) : "",
-		ber: sprintf("%.1f%%", r.ber),
+		ber: sprintf("%.1f", r.ber),
+		loss: (r.loss == null) ? "" : sprintf("%.1f", +r.loss),
 		dur: sprintf("%.1f", r.dur),
 		time: hhmmss(r.tstr ?? ""),
 		ts: +r.ts || 0,
@@ -2484,22 +2864,51 @@ function lhBuildBody(st, file, c2id) {
 		let extra = idFor(miss);
 		for (let c in extra) ids[c] = extra[c];
 	}
-	let idsCn = [], otherIds = [];
+	let idsCn = [], otherIds = [], seenId2 = {};
 	for (let x in idlist) {
+		if (!length(x) || seenId2[x]) continue;
+		seenId2[x] = 1;
 		if (isCnId(x)) push(idsCn, x);
 		else push(otherIds, x);
 	}
 	let id2call = resolveCalls(otherIds);
+	/* 日志里的通联大多是「呼号形式」的记录，ID 是上面 idFor() 反查出来的（存在 ids 里），
+	   原先只把「ID 形式记录」的 ID 送去查地址库，这类记录在 ids-cn.csv / ids-world.csv
+	   里都查不到地址，addr 恒为空。这里把 ids 里的 ID 并进两组查询清单——
+	   两个库都只读缓存，不会为此多扫一次文件。 */
+	for (let c in ids) {
+		let x = trim(sprintf("%s", ids[c] ?? ""));
+		if (!length(x) || seenId2[x]) continue;
+		seenId2[x] = 1;
+		if (isCnId(x)) push(idsCn, x);
+		else push(otherIds, x);
+	}
 	/* 中文库统一用 ids-cn.csv（已合并 BH4GYL/ESI/radiowo）。
 	   同样只读缓存：未命中先按 ID 显示并登记后台补查，不让整页列表等 1 秒扫库。 */
 	let cnr = cnLookupCached(idsCn, cnCallsOnly(calls, ids));
 	let cn = cnr.out;
-	if (length(cnr.missIds) || length(cnr.missCalls)) cnJobKick(cnr.missIds, cnr.missCalls);
-	for (let k in cn.call) id2call[k] = cn.call[k];
+	/* 境外呼号的城市/国家只能从 ids-world.csv 取（中文库只覆盖中国呼号）。
+	   与中文库同样只读缓存，未命中登记后台补查，避免整页列表等扫库。 */
+	let wr = worldLookupCached(otherIds);
+	let wl = wr.out;
+	/* 两次补查必须合并成一次登记：cnJobKick 是「整份覆盖」语义，
+	   分开调用会让后一次把前一次的待查清单（尤其是中文呼号）冲掉。 */
+	let missAll = [], seenMiss = {};
+	for (let a in [cnr.missIds, wr.missIds]) {
+		for (let x in a) {
+			if (!length(x) || seenMiss[x]) continue;
+			seenMiss[x] = 1;
+			push(missAll, x);
+		}
+	}
+	if (length(missAll) || length(cnr.missCalls)) cnJobKick(missAll, cnr.missCalls);
+	for (let k in wl.call) id2call[k] = wl.call[k];
 	let addrMap = {};
 	for (let k in cn.addrId) addrMap[k] = cn.addrId[k];
+	for (let k in wl.addrId) if (!length(addrMap[k] ?? "")) addrMap[k] = wl.addrId[k];
 	let addrCall = {};
 	for (let k in cn.addrCall) addrCall[k] = cn.addrCall[k];
+	for (let k in wl.addrCall) if (!length(addrCall[k] ?? "")) addrCall[k] = wl.addrCall[k];
 	/* 呼号→ID 合并（DMRIds.dat 查不到时用数据库反查） */
 	let call2id = {};
 	for (let k in cn.call2id) call2id[k] = cn.call2id[k];
@@ -2525,6 +2934,7 @@ function lhPatchCalls(rows) {
 		let id = trim(r.id ?? "");
 		if (!length(id)) continue;
 		let e = c.m["I|" + CN_CSV + "|" + id];
+		if (e == null) e = c.m["I|" + ID_CACHE + "|" + id];
 		if (e == null) e = c.m["R|" + id];
 		if (e == null) continue;
 		let ch = false;
@@ -2541,6 +2951,10 @@ function cmdLastheard() {
 	   持久化状态没变时复用已有列表（含 5 分钟上限），避免通话中日志持续增长让缓存反复失效。 */
 	let dbSig = lhDbSig(), sig = lhSig(file), storeSig = lhStoreSig();
 	let fresh = (qs().fresh ?? "") == "1";
+	/* sync=1：强制真正重算一次。fresh 只在「缓存按日志签名判定」时生效，
+	   而 live 写入的缓存带 live=1，会直接复用；页面离开通联界面期间没有实时轮询，
+	   这段时间的通联只存在于日志里，必须靠 sync 才能补进列表。 */
+	let sync = (qs().sync ?? "") == "1";
 	let cc = FS.readfile(LH_CACHE);
 	let cachedBody = null, cachedAge = 9999;
 	if (cc != null && substr(trim(cc), 0, 1) == "{") {
@@ -2558,7 +2972,7 @@ function cmdLastheard() {
 			/* 状态没变就不重算，但最多复用 5 分钟：GPS 图标有 30 分钟有效期、
 			   设置里的本机坐标也可能被改，低频重算一次即可 */
 			let storeOk = cachedAge <= 300 && length(v.storeSig ?? "") && v.storeSig == storeSig;
-			if (dbOk && (liveFresh || storeOk || v.sig == sig || (!fresh && cachedAge <= 30))) {
+			if (!sync && dbOk && (liveFresh || storeOk || v.sig == sig || (!fresh && cachedAge <= 30))) {
 				/* 后台补查可能已经填上了呼号/地址，就地回填后再返回并写回缓存 */
 				if (lhPatchCalls(cachedBody) > 0) {
 					v.body = cachedBody;
@@ -2925,8 +3339,19 @@ function cmdLive() {
 		}
 	}
 	let ids = idFor(calls);
-	let idsCn = [], otherIds = [];
+	let idsCn = [], otherIds = [], seenId2 = {};
 	for (let x in idlist) {
+		if (!length(x) || seenId2[x]) continue;
+		seenId2[x] = 1;
+		if (isCnId(x)) push(idsCn, x);
+		else push(otherIds, x);
+	}
+	/* 呼号形式的记录靠 idFor() 反查出的 ID 才拿到地址，必须一并送进地址库查询，
+	   否则这类记录在 ids-cn.csv / ids-world.csv 里永远查不到 addr（只读缓存，无额外开销）。 */
+	for (let c in ids) {
+		let x = trim(sprintf("%s", ids[c] ?? ""));
+		if (!length(x) || seenId2[x]) continue;
+		seenId2[x] = 1;
 		if (isCnId(x)) push(idsCn, x);
 		else push(otherIds, x);
 	}
@@ -2939,12 +3364,28 @@ function cmdLive() {
 	   避免这一帧 fork awk 扫 1MB CSV（单核约 1 秒）把实时接口拖住。 */
 	let cnr = cnLookupCached(idsCn, cnCallsOnly(calls, ids));
 	let cn = cnr.out;
-	if (length(cnr.missIds) || length(cnr.missCalls)) cnJobKick(cnr.missIds, cnr.missCalls);
-	for (let k in cn.call) id2call[k] = cn.call[k];
+	/* 境外呼号的城市/国家只能从 ids-world.csv 取（中文库只覆盖中国呼号）。
+	   与中文库同样只读缓存，未命中登记后台补查，避免整页列表等扫库。 */
+	let wr = worldLookupCached(otherIds);
+	let wl = wr.out;
+	/* 两次补查必须合并成一次登记：cnJobKick 是「整份覆盖」语义，
+	   分开调用会让后一次把前一次的待查清单（尤其是中文呼号）冲掉。 */
+	let missAll = [], seenMiss = {};
+	for (let a in [cnr.missIds, wr.missIds]) {
+		for (let x in a) {
+			if (!length(x) || seenMiss[x]) continue;
+			seenMiss[x] = 1;
+			push(missAll, x);
+		}
+	}
+	if (length(missAll) || length(cnr.missCalls)) cnJobKick(missAll, cnr.missCalls);
+	for (let k in wl.call) id2call[k] = wl.call[k];
 	let addrMap = {};
 	for (let k in cn.addrId) addrMap[k] = cn.addrId[k];
+	for (let k in wl.addrId) if (!length(addrMap[k] ?? "")) addrMap[k] = wl.addrId[k];
 	let addrCall = {};
 	for (let k in cn.addrCall) addrCall[k] = cn.addrCall[k];
+	for (let k in wl.addrCall) if (!length(addrCall[k] ?? "")) addrCall[k] = wl.addrCall[k];
 
 	for (let k in act) {
 		let p = act[k].p, ts = act[k].ts;
@@ -3138,7 +3579,10 @@ function iniBase(file) {
 function iniLines(file) {
 	if (INI_LINES[file] == null) {
 		let b = iniBase(file);
-		INI_LINES[file] = split(b ?? "", "\n");
+		/* 出厂 ini 是 CRLF：按 "\n" 切开后每行尾部残留 "\r"，
+		   段头 "[General]\r" 末字符不是 "]" 会导致 setIniSec 找不到已有段、
+		   每次保存都把新段追加到文件末尾。这里统一去掉行尾 CR，落盘为 LF。 */
+		INI_LINES[file] = split(replace(b ?? "", /\r/g, ""), "\n");
 	}
 	return INI_LINES[file];
 }
@@ -3245,67 +3689,11 @@ function syncGwIds(ids) {
 	}
 }
 
-/* ---------- 仪表盘 OTA（只更新网页与 API，不重启） ---------- */
+/* ---------- 版本比较（固件 OTA 使用） ---------- */
 let name = ep();
 let method = getenv("REQUEST_METHOD") ?? "GET";
 let pi = pathinfo();
 
-const OTA_CONF = "/etc/mmdvm/dashboard-ota.json";
-const OTA_DIR = "/tmp/dashboard-ota";
-const OTA_CACHE = "/tmp/dashboard-ota-cache.json";
-const OTA_FAIL_CACHE = "/tmp/dashboard-ota-fail.json";
-const OTA_DEFAULT_SRC = "https://gitee.com/xyinmaster/dashboard-ota/raw/main/dashboard.json";
-/* 备用清单：Gitee 不可达时回退到 GitHub API */
-const OTA_DEFAULT_ALT = "https://api.github.com/repos/1083808255/dashboard-ota/contents/dashboard.json";
-const DASH_ENDPOINTS = ["auth","basic","calibration","configs","duplex","fw","ids","lastheard","lhclear","live","livecfg","log","luci","ota","page","ports","screen","services","status","system","tg","wifi","xlxhosts"];
-
-function otaConf() {
-	let d = FS.readfile(OTA_CONF);
-	if (d == null) return {};
-	let v = null;
-	try { v = json(d); } catch (e) { v = null; }
-	return (type(v) == "object" && v != null) ? v : {};
-}
-/* 机型专用清单：本机型使用 dashboard-hlk7628.json，避免给不匹配机型推错前端。 */
-function otaModelName() {
-	return API_MODEL;
-}
-function otaSource() {
-	let u = trim(otaConf().url ?? "") || OTA_DEFAULT_SRC;
-	let m = otaModelName();
-	if (!length(m)) return u;
-	/* 把清单 URL 末段文件名替换为机型专用版本；自定义 URL 不含 .json 结尾时保持原样 */
-	let nu = replace(u, /[^\/]+\.json$/, "dashboard-" + m + ".json");
-	return (nu == u) ? u : nu;
-}
-function dashVersion() {
-	let v = FS.readfile("/www-dash/VERSION");
-	return (v == null) ? "unknown" : (trim(v) || "unknown");
-}
-function otaFetch(url) {
-	/* 用固件自带的 uclient-fetch（curl 不一定预装）；加时间戳参数避开 CDN 缓存 */
-	let f = "/tmp/dashboard-ota-manifest.json";
-	let u = url + ((index(url, "?") >= 0) ? "&" : "?") + "t=" + time();
-	sh("rm -f " + sq(f));
-	sh("uclient-fetch -q -T 20 -O " + sq(f) + " " + sq(u) + " 2>/dev/null");
-	let o = FS.readfile(f);
-	if (o == null || !length(trim(o))) return null;
-	let v = null;
-	try { v = json(o); } catch (e) { v = null; }
-	if (type(v) != "object" || v == null) return null;
-	/* GitHub contents API 返回 base64 内容，解码后再解析清单 */
-	if (index(url, "api.github.com") >= 0 && v.content != null) {
-		let b = "";
-		for (let p in split(v.content, "\n")) b = b + trim(p);
-		let t = null;
-		try { t = b64dec(b); } catch (e) { t = null; }
-		if (t == null) return null;
-		let m = null;
-		try { m = json(t); } catch (e) { m = null; }
-		return (type(m) == "object" && m != null) ? m : null;
-	}
-	return v;
-}
 /* 版本序列（主版本号 = V 后小数点前的整数）。仅在序列相同时才比较新旧，
    序列不同视为「不互通」：V0.6xx 与 V1.xx 是两条独立版本线，
    旧线设备不允许通过 OTA 跨线升级到新线（只能本地刷机）。
@@ -3330,244 +3718,6 @@ function otaNewer(a, b) {
 	if (verCross(a, b)) return false;
 	return a > b;
 }
-/* 清单短时缓存：正常检查走缓存，减少 GitHub API 调用；拉取失败时退回旧缓存 */
-function otaCacheGet(ttl, url) {
-	let d = FS.readfile(OTA_CACHE);
-	if (d == null) return null;
-	let v = null;
-	try { v = json(d); } catch (e) { v = null; }
-	if (type(v) != "object" || v == null) return null;
-	if ((v.url ?? "") != url) return null;
-	if (ttl > 0 && (time() - (+(v.t ?? 0))) > ttl) return null;
-	return (type(v.m) == "object") ? v.m : null;
-}
-function otaCachePut(url, m) {
-	FS.writefile(OTA_CACHE, sprintf("%J", { t: time(), url: url, m: m }) + "\n");
-}
-/* 失败负缓存：弱网/断网时不要每次检查都阻塞 20 秒×2 源去拉清单 */
-function otaFailGet(url, ttl) {
-	let d = FS.readfile(OTA_FAIL_CACHE);
-	if (d == null) return false;
-	let v = null;
-	try { v = json(d); } catch (e) { v = null; }
-	if (type(v) != "object" || v == null || v.url != url) return false;
-	return (time() - (+(v.t ?? 0))) <= ttl;
-}
-function otaFailPut(url) {
-	FS.writefile(OTA_FAIL_CACHE, sprintf("%J", { t: time(), url: url }) + "\n");
-}
-function otaFailClear() { sh("rm -f " + sq(OTA_FAIL_CACHE)); }
-function otaManifest(url, allowFailCache) {
-	let c = otaCacheGet(300, url);
-	if (c != null) return c;
-	let old = otaCacheGet(0, url);
-	let normal = (allowFailCache !== false);
-	if (normal && otaFailGet(url, 120)) return old;
-	/* 安装路径要拿最新清单，不能被正在进行的「检查」单飞挡回去；
-	   普通检查才复用单飞，避免多个页面同时触发公网请求。 */
-	let gotCheckLock = normal && !inFlight("otacheck", 45);
-	if (normal && !gotCheckLock) return old;
-	let m = otaFetch(url);
-	if (m == null && url == otaSource()) m = otaFetch(replace(OTA_DEFAULT_ALT, /[^\/]+\.json$/, "dashboard-" + otaModelName() + ".json"));
-	let best = m;
-	if (best == null) best = old;
-	else if (old != null && otaNewer(trim(old.version ?? ""), trim(best.version ?? ""))) best = old;
-	if (m != null && best == m) {
-		otaCachePut(url, m);
-		otaFailClear();
-	} else if (m == null && old == null && normal) {
-		otaFailPut(url);
-	}
-	if (gotCheckLock) inFlightDone("otacheck");
-	return best;
-}
-/* 清单里的 url 可以是相对路径，按清单地址所在目录拼接 */
-function otaAbs(base, u) {
-	if (match(u, /^https?:\/\//) != null) return u;
-	let i = length(base);
-	while (i > 0 && substr(base, i - 1, 1) != "/") i--;
-	return substr(base, 0, i) + u;
-}
-function otaInstallFile(src, dst, mode) {
-	sh("cp " + sq(src) + " " + sq(dst + ".new") + " 2>/dev/null");
-	let st = FS.stat(dst + ".new");
-	if (st == null) return false;
-	sh("chmod " + mode + " " + sq(dst + ".new"));
-	sh("mv " + sq(dst + ".new") + " " + sq(dst));
-	return true;
-}
-function otaLinks(list) {
-	for (let e in list) {
-		let n = sprintf("%s", e);
-		if (match(n, /^[A-Za-z0-9_-]+$/) == null) continue;
-		sh("ln -sf api.uc /www-dash/api/" + n);
-	}
-}
-/* 把 API 源码预编译为字节码：单核设备（MT7628）上每次请求可省约 0.5 秒。
-   编译失败时保留源码，不影响功能 */
-function otaCompileApi() {
-	let p = "/www-dash/api/api.uc";
-	if (FS.stat(p) == null) return;
-	sh("cp -f " + p + " " + p + ".src; ucode -c -s -o " + p + ".bc " + p + ".src >/dev/null 2>&1 && chmod 755 " + p + ".bc && mv -f " + p + ".bc " + p);
-}
-function otaInstallFrom(dir, endpoints, version) {
-	let ok = otaInstallFile(dir + "/app.html", "/www-dash/app.html", "0644");
-	if (!otaInstallFile(dir + "/index.html", "/www-dash/index.html", "0644")) ok = false;
-	if (!otaInstallFile(dir + "/api/api.uc", "/www-dash/api/api.uc", "0755")) ok = false;
-	if (length(version)) FS.writefile("/www-dash/VERSION", version + "\n");
-	else otaInstallFile(dir + "/VERSION", "/www-dash/VERSION", "0644");
-	otaLinks(endpoints);
-	otaCompileApi();
-	return ok;
-}
-function otaBackup() {
-	let f = "/root/dashboard-backup-" + time() + ".tar.gz";
-	sh("tar -czf " + sq(f) + " -C /www-dash app.html index.html api/api.uc VERSION 2>/dev/null");
-	let st = FS.stat(f);
-	return (st != null && st.size > 0) ? f : "";
-}
-function otaPrune() {
-	let out = trim(sh("ls -1t /root/dashboard-backup-*.tar.gz 2>/dev/null"));
-	if (!length(out)) return;
-	let a = split(out, "\n");
-	for (let i = 5; i < length(a); i++) sh("rm -f " + sq(trim(a[i])));
-}
-function otaInfoBody() {
-	let c = otaConf();
-	return { ok: true, current: dashVersion(), source: otaSource(), defaultSource: OTA_DEFAULT_SRC,
-		last: c.last ?? 0, lastVersion: c.lastVersion ?? "",
-		hasBackup: length(trim(sh("ls -1t /root/dashboard-backup-*.tar.gz 2>/dev/null | head -1"))) > 0 };
-}
-/* 安装后自检：页面文件完整，新 API 能正常响应且版本号正确。
-   旧实现通过 HTTP 请求本机 /api/ota?act=info，OTA 安装本身占一个 CGI 槽，
-   页面轮询占满 6 个槽时会误判失败并回滚；这里改为本地文件检查。 */
-function otaHealth(ver) {
-	let ast = FS.stat("/www-dash/app.html");
-	if (ast == null || ast.size < 10000) return false;
-	let html = FS.readfile("/www-dash/app.html");
-	if (html == null || index(html, "</html>") < 0) return false;
-	let apiFile = "/www-dash/api/api.uc";
-	let ast2 = FS.stat(apiFile);
-	if (ast2 == null || !(ast2.size > 0)) return false;
-	/* 页面由 uhttpd 直接读文件，API 文件存在且版本正确即可证明安装完成 */
-	if (length(ver) && trim(FS.readfile("/www-dash/VERSION") ?? "") != ver) return false;
-	return true;
-}
-/* 安装/回滚会替换整个 /www-dash 并占用固定 /tmp/dashboard-ota 目录，
-   必须单飞；下面的 helper 保证所有返回路径都释放锁。 */
-function otaWriteFail(msg) { inFlightDone("otainstall"); return fail(msg); }
-function otaWriteOut(obj) { inFlightDone("otainstall"); return out(obj); }
-function cmdOta() {
-	let q = qs();
-	let act = q.act ?? "info";
-	if (act == "info") {
-		out(otaInfoBody());
-		return;
-	}
-	if (act == "seturl") {
-		if (method != "POST") return fail("需要 POST");
-		let u = trim(q.url ?? "");
-		if (match(u, /^https?:\/\/[^ ]+$/) == null) return fail("更新源必须是 http/https 地址");
-		let c = otaConf(); c.url = u;
-		FS.writefile(OTA_CONF, sprintf("%J", c) + "\n");
-		return out({ ok: true, source: u });
-	}
-	if (act == "check") {
-		let src = otaSource();
-		let m = otaManifest(src, true);
-		if (m == null) return fail("无法获取更新清单：" + src);
-		let cur = dashVersion();
-		let latest = trim(m.version ?? "");
-		if (!length(latest)) return fail("更新清单缺少 version");
-		/* 跨版本线不算有更新：告诉前端原因，安装按钮保持禁用 */
-		let cross = (cur != "unknown") && verCross(cur, latest);
-		return out({ ok: true, current: cur, latest: latest,
-			updateAvailable: !cross && ((cur == "unknown") || otaNewer(latest, cur)),
-			crossSeries: cross,
-			notes: cross ? ("仪表盘版本线不互通：" + cur + " 不能通过 OTA 升级到 " + latest + "，请本地刷机升级") : (m.notes ?? ""),
-			size: m.size ?? 0, source: src });
-	}
-	if (act == "install") {
-		if (method != "POST") return fail("需要 POST");
-		if (inFlight("otainstall", 180)) return fail("已有更新或回滚正在执行，请稍后重试");
-		let src = otaSource();
-		let m = otaManifest(src, false);
-		if (m == null) return otaWriteFail("无法获取更新清单");
-		/* 跨版本线（V0.6xx -> V1.xx）不走 OTA：安装接口同样拦截，避免前端被绕过 */
-		let nver = trim(m.version ?? "");
-		if (nver != "" && verCross(dashVersion(), nver))
-			return otaWriteFail("仪表盘版本线不互通：" + dashVersion() + " 不能通过 OTA 升级到 " + nver + "，请本地刷机升级");
-		let u = otaAbs(src, trim(m.url ?? ""));
-		if (!length(u)) return otaWriteFail("更新清单缺少 url");
-		let sha = lc(trim(m.sha256 ?? ""));
-		if (!length(sha)) return otaWriteFail("更新清单缺少 sha256");
-		sh("rm -rf " + sq(OTA_DIR));
-		sh("mkdir -p " + sq(OTA_DIR));
-		let pkg = OTA_DIR + "/package.tar.gz";
-		sh("uclient-fetch -q -T 120 -O " + sq(pkg) + " " + sq(u) + " 2>/dev/null");
-		let st = FS.stat(pkg);
-		if (st == null || st.size == 0) return otaWriteFail("更新包下载失败");
-		let want = +m.size || 0;
-		if (want > 0 && st.size != want) return otaWriteFail("更新包大小不匹配");
-		let got = lc(trim(split(trim(sh("sha256sum " + sq(pkg))), " ")[0]));
-		if (got != sha) return otaWriteFail("sha256 校验失败");
-		/* 只允许更新这几类文件，拒绝包内的其它路径 */
-		let lines = split(trim(sh("tar -tzf " + sq(pkg) + " 2>/dev/null")), "\n");
-		if (!length(lines)) return otaWriteFail("更新包损坏");
-		let okFiles = ["app.html", "index.html", "api/api.uc", "VERSION"];
-		for (let l in lines) {
-			let n = trim(replace(l, "./", ""));
-			if (!length(n) || substr(n, length(n) - 1, 1) == "/") continue;
-			let ok = false;
-			for (let a in okFiles) if (a == n) { ok = true; break; }
-			if (!ok) return otaWriteFail("更新包包含非法文件：" + n);
-		}
-		let stage = OTA_DIR + "/stage";
-		sh("mkdir -p " + sq(stage) + " && tar -xzf " + sq(pkg) + " -C " + sq(stage) + " 2>/dev/null");
-		/* 机型隔离：只接受本机型源码打出的包，避免发错机型覆盖本机前端 */
-		let apisrc = FS.readfile(stage + "/api/api.uc");
-		if (apisrc == null || index(apisrc, "const API_MODEL = '" + API_MODEL + "';") < 0)
-			return otaWriteFail("更新包与本机型不匹配（需要 " + API_MODEL + "），已中止安装");
-		/* 安装前先检查新 api.uc 语法，避免把接口文件写坏 */
-		let chk = sh("ucode -c -o " + sq(OTA_DIR + "/syntax.ucb") + " " + sq(stage + "/api/api.uc") + " 2>&1; echo EXIT:$?");
-		if (index(chk, "EXIT:0") < 0) return otaWriteFail("更新包内 api.uc 未通过语法检查，已中止安装");
-		let bak = otaBackup();
-		let eps = (type(m.endpoints) == "array") ? m.endpoints : DASH_ENDPOINTS;
-		let nv = trim(m.version ?? "");
-		let insOk = otaInstallFrom(stage, eps, nv);
-		/* 安装后自检：文件替换失败或新接口异常时，用刚才的备份自动回滚 */
-		if (!insOk || !otaHealth(nv)) {
-			if (length(bak)) {
-				let rs = OTA_DIR + "/rollback";
-				sh("mkdir -p " + sq(rs));
-				sh("tar -xzf " + sq(bak) + " -C " + sq(rs) + " 2>/dev/null");
-				otaInstallFrom(rs, DASH_ENDPOINTS, "");
-				sh("rm -rf " + sq(OTA_DIR));
-				return otaWriteFail("安装后自检失败，已自动回滚到上一版本");
-			}
-			sh("rm -rf " + sq(OTA_DIR));
-			return otaWriteFail("安装后自检失败，且没有可用备份，请手动处理");
-		}
-		otaPrune();
-		let c = otaConf(); c.last = time(); c.lastVersion = nv;
-		FS.writefile(OTA_CONF, sprintf("%J", c) + "\n");
-		sh("rm -rf " + sq(OTA_DIR));
-		return otaWriteOut({ ok: true, version: nv, backup: length(bak) > 0, verified: true });
-	}
-	if (act == "rollback") {
-		if (method != "POST") return fail("需要 POST");
-		if (inFlight("otainstall", 180)) return fail("已有更新或回滚正在执行，请稍后重试");
-		let f = trim(sh("ls -1t /root/dashboard-backup-*.tar.gz 2>/dev/null | head -1"));
-		if (!length(f)) return otaWriteFail("没有可回滚的备份");
-		let stage = OTA_DIR + "/rollback";
-		sh("rm -rf " + sq(OTA_DIR) + "; mkdir -p " + sq(stage));
-		sh("tar -xzf " + sq(f) + " -C " + sq(stage) + " 2>/dev/null");
-		otaInstallFrom(stage, DASH_ENDPOINTS, "");
-		sh("rm -rf " + sq(OTA_DIR));
-		return otaWriteOut({ ok: true, version: dashVersion(), from: f });
-	}
-	return fail("未知操作");
-}
 
 /* ---------- 整机固件 OTA（全量 sysupgrade） ---------- */
 const FW_DIR = "/tmp/fw-ota";
@@ -3575,8 +3725,8 @@ const FW_IMAGE = FW_DIR + "/image.bin";
 const FW_RC = FW_DIR + "/rc";
 const FW_SHA = FW_DIR + "/sha";
 const FW_STATE_FILE = FW_DIR + "/state.json";
-const FW_DEFAULT_SRC = "https://gitee.com/xyinmaster/mmdvm-openwrt-ota/raw/main/fw/";
-const FW_DEFAULT_ALT = "https://ghproxy.net/https://raw.githubusercontent.com/1083808255/dashboard-ota/main/fw/";
+const FW_DEFAULT_SRC = "https://gitee.com/xyinmaster/mmdvm-openwrt-ota/raw/main/";
+const FW_DEFAULT_ALT = "https://ghproxy.net/https://raw.githubusercontent.com/1083808255/dashboard-ota/main/";
 /* 固件更新检查结果缓存（5 分钟）：4G/弱网下每次刷页面都探测太慢 */
 const FWCHECK_CACHE = "/tmp/dashboard_fwcheck.json";
 const FWCHECK_TTL   = 300;
@@ -3596,6 +3746,19 @@ function fwBoardKey(b) {
 function fwVersion() {
 	let v = trim(FS.readfile("/etc/mmdvm/fw.version") ?? "");
 	return length(v) ? v : "unknown";
+}
+/* 本机所属版本线：V1.xx（热点集成盒子）返回 "v1"，V0.6xx（单模块）与没有
+   fw.version 的老固件返回空串。两条线用物理隔离的 OTA 通道：V1 走 fw-v1/
+   与 hilink_hlk-7628n-v1.json，单模块走 fw/ 与 hilink_hlk-7628n.json，
+   设备只请求本线的清单，不会先读到对方的清单再被跨线判断拦下。
+   注意：ucode 不支持函数前向引用，verSeries() 定义在本段之前，可直接调用。 */
+function fwLine() {
+	let v = fwVersion();
+	return ((v == "unknown" ? -1 : verSeries(v)) >= 1) ? "v1" : "";
+}
+/* 清单相对路径（含目录），拼在 FW_DEFAULT_SRC / FW_DEFAULT_ALT 之后 */
+function fwManifestPath(bk) {
+	return (fwLine() == "v1") ? ("fw-v1/" + bk + "-v1.json") : ("fw/" + bk + ".json");
 }
 /* 发行目标，用于清单兜底匹配与防刷错 */
 function fwTarget() {
@@ -3634,11 +3797,11 @@ function fwFetchManifest(url) {
 function fwManifest() {
 	let cand = [fwBoardKey(fwBoard()), fwBoardKey(fwTarget())];
 	for (let key in cand) {
-		let m = fwFetchManifest(FW_DEFAULT_SRC + key + ".json");
+		let m = fwFetchManifest(FW_DEFAULT_SRC + fwManifestPath(key));
 		if (type(m) == "object") return m;
 	}
 	for (let key in cand) {
-		let m = fwFetchManifest(FW_DEFAULT_ALT + key + ".json");
+		let m = fwFetchManifest(FW_DEFAULT_ALT + fwManifestPath(key));
 		if (type(m) == "object") return m;
 	}
 	return null;
@@ -3647,19 +3810,37 @@ function fwNewer(a, b) {
 	if (match(a, /^[0-9]+$/) != null && match(b, /^[0-9]+$/) != null) return +a > +b;
 	return otaNewer(a, b);
 }
-/* 当前固件与清单固件不在同一版本序列（V0.6xx <-> V1.xx）时提示不走 OTA */
-function fwCrossMsg(cur, ver) {
-	return "固件版本线不互通：" + cur + " 不能通过 OTA 升级到 " + ver + "，请本地刷机升级";
+/* 版本线双向互不通过 OTA 升级：V0.6xx 不能升到 V1.xx，V1.xx 也不能回退到 V0.6xx。
+   未知版本（没有 fw.version 的老固件）按旧线 V0 处理，禁止跨线升到 V1.xx。
+   "new"：清单属于更新的版本线，本机旧线不能 OTA 升级；
+   "old"：清单属于更旧的版本线，本机新线不能 OTA 回退；同序列返回 ""。 */
+function fwCurSeries(cur) {
+	return (cur == "unknown") ? 0 : verSeries(cur);
+}
+function fwCrossKind(cur, ver) {
+	let a = fwCurSeries(cur), b = verSeries(ver);
+	if (a < 0 || b < 0 || a == b) return "";
+	return (b > a) ? "new" : "old";
+}
+function fwCrossMsg(cur, ver, kind) {
+	if (kind == "old")
+		return "线上清单仍是 " + ver + "（旧版本线），本机 " + cur + " 不支持回退到旧版本，已是最新";
+	if (cur == "unknown")
+		return "当前固件版本未知（旧版本线），不能通过 OTA 升级到 " + ver + "，请本地刷机升级";
+	return "本机 " + cur + " 属于旧版本线，不能通过 OTA 升级到 " + ver + "，请本地刷机升级";
 }
 function fwStopSvc() {
-	sh("/etc/init.d/mmdvmhost stop >/dev/null 2>&1");
-	sh("/etc/init.d/nextiondriver stop >/dev/null 2>&1");
-	sh("/etc/init.d/dmrgateway stop >/dev/null 2>&1");
+	/* 只停 MMDVMHost：它是唯一直接打开 /dev/ttyS1 的进程（[Modem] UARTPort=/dev/ttyS1）。
+	   NextionDriver（modem 模式）和 DMRGateway 都只走 UDP 网络层，不碰物理串口，不用停。
+	   2026-12-19（台账 183）：停 MMDVMHost 不再联动停 NextionDriver / DMRGateway，
+	   用户最终方案就是只停 MMDVMHost。 */
+	sh("ubus call service delete '{\"name\":\"mmdvmhost\"}' >/dev/null 2>&1");
+	sh("killall -9 MMDVMHost >/dev/null 2>&1");
 }
 function fwStartSvc() {
-	sh("/etc/init.d/nextiondriver start >/dev/null 2>&1");
-	sh("/etc/init.d/mmdvmhost start >/dev/null 2>&1");
-	sh("/etc/init.d/dmrgateway start >/dev/null 2>&1");
+	/* 启动 MMDVMHost，只起它自己（NextionDriver / DMRGateway 不受影响，也不带起）。
+	   丢后台立刻返回。 */
+	sh("( /etc/init.d/mmdvmhost start ) </dev/null >/dev/null 2>&1 &");
 }
 function fwFreeKb() {
 	let a = words(trim(sh("df -k /tmp 2>/dev/null | tail -1")));
@@ -3714,7 +3895,7 @@ function cmdFw() {
 	if (act == "info") {
 		let s = fwStateRead();
 		return out({ ok: true, current: cur, board: board, phase: trim(s.phase ?? ""),
-			source: FW_DEFAULT_SRC + fwBoardKey(board) + ".json" });
+			source: FW_DEFAULT_SRC + fwManifestPath(fwBoardKey(board)) });
 	}
 	if (act == "check") {
 		/* 5 分钟内复用上次结果；失败也写入缓存，避免弱网下每次都最长等 32 秒 */
@@ -3741,13 +3922,16 @@ function cmdFw() {
 		if (!length(err) && length(mb) && mb != board) err = "固件机型不匹配：" + mb;
 		let mt = (m == null) ? "" : trim(m.target ?? "");
 		if (!length(err) && length(mt) && mt != fwTarget()) err = "固件目标平台不匹配：" + mt;
-		let cross = !length(err) && (cur != "unknown") && verCross(cur, ver);
-		if (cross) err = fwCrossMsg(cur, ver);
+		/* 版本线双向隔离：旧线（V0.6xx，含没有 fw.version 的老固件）不能 OTA 升到
+		   V1.xx；新线 V1.xx 也不能 OTA 回退到旧线。两种情况都不算「有更新」，
+		   只在 crossSeries 里标出方向，由前端给不同提示。 */
+		let cross = length(err) ? "" : fwCrossKind(cur, ver);
 		let body;
 		if (length(err)) body = { ok: false, error: err };
 		else body = { ok: true, current: cur, latest: ver, versionName: trim(m.versionName ?? ver),
 			board: board, target: fwTarget(), size: +(m.size ?? 0), notes: trim(m.notes ?? ""),
-			crossSeries: cross, updateAvailable: (cur == "unknown") || fwNewer(ver, cur) };
+			crossSeries: cross, crossMsg: length(cross) ? fwCrossMsg(cur, ver, cross) : "",
+			updateAvailable: !length(cross) && ((cur == "unknown") || fwNewer(ver, cur)) };
 		try { writeCache(FWCHECK_CACHE, { t: time(), key: ckey, body: body }); } catch (e) {}
 		inFlightDone("fwcheck");
 		return out(body);
@@ -3761,9 +3945,12 @@ function cmdFw() {
 		if (length(mb) && mb != board) return fwWriteFail("固件机型不匹配：" + mb);
 		let mt = trim(m.target ?? "");
 		if (length(mt) && mt != fwTarget()) return fwWriteFail("固件目标平台不匹配：" + mt);
-		/* 跨版本线（V0.6xx -> V1.xx）只能本地刷机，OTA 通道直接拒绝 */
+		/* 版本线双向隔离：旧线不能升到 V1.xx，V1.xx 也不能回退到旧线，OTA 通道直接拒绝 */
 		let mver = trim(sprintf("%s", m.version ?? ""));
-		if ((cur != "unknown") && verCross(cur, mver)) return fwWriteFail(fwCrossMsg(cur, mver));
+		let mcross = fwCrossKind(cur, mver);
+		if (length(mcross)) return fwWriteFail(fwCrossMsg(cur, mver, mcross));
+		/* 同序列也不允许装成更旧或相同的版本（防回退） */
+		if ((cur != "unknown") && !fwNewer(mver, cur)) return fwWriteFail("线上固件 " + mver + " 不比当前 " + cur + " 新，无需升级");
 		let u = trim(m.url ?? "");
 		if (match(u, /^https?:\/\/[^ ]+$/) == null) return fwWriteFail("固件地址无效");
 		let sha = lc(trim(m.sha256 ?? ""));
@@ -3782,7 +3969,7 @@ function cmdFw() {
 		sh("(uclient-fetch -q -T 300 -O " + sq(FW_IMAGE) + " " + sq(u) + "; echo $? > " + sq(FW_RC)
 			+ "; sha256sum " + sq(FW_IMAGE) + " 2>/dev/null | cut -d' ' -f1 > " + sq(FW_SHA)
 			+ "; [ -s " + sq(FW_SHA) + " ] || echo none > " + sq(FW_SHA)
-			+ "; /etc/init.d/nextiondriver start >/dev/null 2>&1; /etc/init.d/mmdvmhost start >/dev/null 2>&1; /etc/init.d/dmrgateway start >/dev/null 2>&1"
+			+ "; /etc/init.d/mmdvmhost stop >/dev/null 2>&1; sleep 1; /etc/init.d/mmdvmhost start >/dev/null 2>&1"
 			+ "; rm -rf " + sq(lockDir("fwwrite")) + ") >/dev/null 2>&1 &");
 		return out({ ok: true, phase: "downloading" });
 	}
@@ -3806,9 +3993,9 @@ function cmdFw() {
 		   刷写前先停电台服务：镜像 10.4MB 还压在 /tmp，MMDVMHost 又占 62MB，
 		   不停的话刷写阶段可用内存只剩十几 MB。刷写失败时把服务恢复回来。
 		   成功会直接重启，/tmp 上的锁自然消失。 */
-		sh("(sleep 2; /etc/init.d/mmdvmhost stop >/dev/null 2>&1; /etc/init.d/nextiondriver stop >/dev/null 2>&1; /etc/init.d/dmrgateway stop >/dev/null 2>&1;"
+		sh("(sleep 2; /etc/init.d/mmdvmhost stop >/dev/null 2>&1;"
 			+ " sysupgrade " + sq(FW_IMAGE)
-			+ " || { /etc/init.d/nextiondriver start >/dev/null 2>&1; /etc/init.d/mmdvmhost start >/dev/null 2>&1; /etc/init.d/dmrgateway start >/dev/null 2>&1; };"
+			+ " || { sleep 1; /etc/init.d/mmdvmhost start >/dev/null 2>&1; };"
 			+ " rm -rf " + sq(lockDir("fwwrite")) + ") > " + sq(FW_DIR + "/upgrade.log") + " 2>&1 &");
 		return out({ ok: true, phase: "installing", version: trim(s.version ?? "") });
 	}
@@ -3816,13 +4003,17 @@ function cmdFw() {
 }
 
 /* ---------- 串口屏固件刷写 / 双工板固件刷写 ---------- */
-/* 两项操作都要独占串口：屏幕走 STM32 的 UART2 透传（mmdvm-screen 自己封 0x80 帧），
-   双工板走 STM32 串口 ISP（stm32flash 直连 /dev/ttyS1）。MMDVMHost 必须停掉，
-   否则两边同时读写同一个 tty。 */
+/* 两项操作都要独占串口：屏幕走 STM32 的 UART2（mmdvm-screen 用 0x83 指令通道
+   下发 Nextion 指令、0x81 升级数据通道灌固件数据），双工板走 STM32 串口 ISP
+   （stm32flash 直连 /dev/ttyS1）。MMDVMHost 必须停掉，否则两边同时读写同一个 tty。 */
 const SCREEN_DIR   = "/tmp/screen-ota";
 const SCREEN_STATE = SCREEN_DIR + "/state.json";
+/* 最近一次刷入的固件包文件名：/tmp 重启即清空，这里落 overlay 供页面长期显示 */
+const SCREEN_LAST  = "/etc/mmdvm/screen-last.json";
 /* 刷写结束后后台回读屏幕信息的落盘位置 */
 const SCREEN_INFO  = SCREEN_DIR + "/info.txt";
+/* 刷写器收尾逐档探测到的屏幕真实波特率：开机脚本与页面都以此为准 */
+const SCREEN_BAUD_FILE = "/etc/mmdvm/screen-baud";
 const DUPLEX_DIR   = "/tmp/duplex-ota";
 const DUPLEX_STATE = DUPLEX_DIR + "/state.json";
 const DUPLEX_IMAGE = "/usr/share/mmdvm/firmware/duplex_gpio_115200.bin";
@@ -3905,11 +4096,6 @@ function streamToFile(dir, name, maxKb) {
 	if (st == null || st.size != total) { FS.unlink(out); return fail("固件写入不完整"); }
 	return total;
 }
-/* 运行时版本号：VERSION 文件形如 V0.694 */
-function dashVersionRaw() {
-	let v = trim(FS.readfile("/www-dash/VERSION") ?? "");
-	return length(v) ? v : "";
-}
 /* 解析屏幕型号与固件版本，三个来源按可靠性排序：
    1. BOARDINFO：开机时 mmdvm-boardinfo 从 NextionDriver 日志抓到并固化，最可靠
    2. info.txt：刚刷完由后台回读写入（服务停着、ttyS1 独占，能拿到 comok）
@@ -3923,25 +4109,39 @@ function screenInfoRead(dir) {
 		o.model = trim(sprintf("%s", bi.screen ?? ""));
 		o.fwver = trim(sprintf("%s", bi.screenfw ?? ""));
 	}
-	if (length(o.model) && length(o.fwver)) return o;
+	/* info.txt：每次刷完屏幕都会重写（后台脚本循环 mmdvm-screen model），
+	   它比 BOARDINFO（开机快照）更新。如果 info.txt 里能解析出型号和版本，
+	   就用它覆盖 BOARDINFO 的值，同时把新值写回 BOARDINFO 缓存，
+	   让后续所有读取都拿到最新型号（否则电台信息行永远停在开机快照）。 */
+	let refreshed = false;
 	let t = FS.readfile(dir + "/info.txt");
 	if (t != null) {
 		let m = match(t, /raw=([^\r\n]+)/);
 		if (m != null) {
-			/* 实测两种形态（comok 后可能是逗号也可能是空格，字段数差一位）：
-			     raw=comok,1,0,TJC4832K035_011R,159,61699,DB6948654F174431,33554432
-			     raw=comok 1,30614-0,TJC4832K035_011R,159,61699,...
-			   所以不按固定下标取：找带下划线的型号字段，紧随其后的数字就是版本。 */
 			let f = split(m[1], ",");
 			for (let i = 0; i < length(f); i++) {
 				let v = trim(f[i]);
 				if (match(v, /^[A-Za-z][A-Za-z0-9]*_[A-Za-z0-9]+$/) == null) continue;
-				o.model = substr(v, 0, index(v, "_"));
+				let nm = substr(v, 0, index(v, "_"));
 				let nx = trim(replace(f[i + 1] ?? "", ".", ""));
-				if (match(nx, /^[0-9]+$/) != null) o.fwver = nx;
+				if (match(nx, /^[0-9]+$/) != null && length(nm)) {
+					o.model = nm;
+					o.fwver = nx;
+					refreshed = true;
+				}
 				break;
 			}
 		}
+	}
+	/* 同步回写 BOARDINFO：让后续系统状态也看到新屏幕型号（台账 150） */
+	if (refreshed && length(o.model) && length(o.fwver)) {
+		try {
+			let cur = json(FS.readfile(BOARDINFO) ?? "") ?? {};
+			cur.screen = o.model;
+			cur.screenfw = o.fwver;
+			cur.t = time();
+			writeCache(BOARDINFO, cur);
+		} catch (e) {}
 	}
 	if (length(o.model) && length(o.fwver)) return o;
 	/* 最后兜底：直接扫当前日志（仅在没有刷写记录、开机脚本也没抓到时才会走到） */
@@ -3964,7 +4164,12 @@ function flashStatus(dir, extra) {
 		let rcVal = int(trim(rc));
 		phase = (rcVal == 0) ? "done" : "error";
 		s.phase = phase;
-		if (rcVal != 0) s.error = trim(replace(split(trim(FS.readfile(dir + "/log.txt") ?? ""), "\n")[0] ?? "", "mmdvm-screen: ", ""));
+		if (rcVal == 2) {
+			/* 数据全发完但屏幕重启后不认：多半是固件包与屏幕型号不符，或文件损坏 */
+			s.error = "数据已发送完毕，但屏幕重启后无应答，固件可能不适配或已损坏";
+		} else if (rcVal != 0) {
+			s.error = trim(replace(split(trim(FS.readfile(dir + "/log.txt") ?? ""), "\n")[0] ?? "", "mmdvm-screen: ", ""));
+		}
 		if (!length(trim(s.error ?? ""))) s.error = (rcVal == 0) ? "" : "刷写失败（返回码 " + rcVal + "）";
 		screenStateWrite((dir == SCREEN_DIR) ? SCREEN_STATE : DUPLEX_STATE, s);
 	}
@@ -3985,13 +4190,39 @@ function flashStatus(dir, extra) {
 			}
 		}
 	}
-	/* 版本与型号一律取屏幕实际应答，不再回仪表盘版本 */
+	/* 版本与型号一律取屏幕实际应答 */
 	let info = screenInfoRead(dir);
 	/* 完成态没有日志进度可读（rc.txt 一出现就不再解析日志），直接给 100 */
 	if (phase == "done") got = 100;
-	let o = { ok: true, phase: phase, error: trim(s.error ?? ""), file: trim(s.file ?? ""),
-		size: +(s.total ?? 0), pct: got, baud: +(s.baud ?? 512000),
+	/* 最近刷入的固件包文件名：/tmp 状态里的 file 重启就没了，
+	   空时回落到 overlay 上记录的上一包名，页面重启后仍能看到 */
+	let fname = trim(s.file ?? "");
+	if (dir == SCREEN_DIR && !length(fname)) {
+		let lv = null;
+		try { lv = json(FS.readfile(SCREEN_LAST) ?? ""); } catch (e) { lv = null; }
+		if (type(lv) == "object" && lv != null) fname = trim(lv.file ?? "");
+	}
+	/* 屏幕固件自身配置的波特率：状态里没有时回落到 overlay 上记录的值，
+	   页面重开也能带出上次的选择 */
+	let sbaud = +(s.sbaud ?? 0);
+	/* 刷写器收尾逐档探测后会把实测生效的档位写到 SCREEN_BAUD_FILE，
+	   它比用户在下拉框里选的更可靠（选错档位时以实测为准），优先采用。 */
+	if (dir == SCREEN_DIR) {
+		let pb = trim(FS.readfile(SCREEN_BAUD_FILE) ?? "");
+		if (match(pb, /^[0-9]+$/) != null && +pb > 0) sbaud = +pb;
+	}
+	if (dir == SCREEN_DIR && !sbaud) {
+		let lv2 = null;
+		try { lv2 = json(FS.readfile(SCREEN_LAST) ?? ""); } catch (e) { lv2 = null; }
+		if (type(lv2) == "object" && lv2 != null) sbaud = +(lv2.sbaud ?? 0);
+	}
+	if (!sbaud) sbaud = 115200;
+	let o = { ok: true, phase: phase, error: trim(s.error ?? ""), file: fname,
+		size: +(s.total ?? 0), pct: got, baud: +(s.baud ?? 512000), sbaud: sbaud,
 		version: info.fwver, model: info.model, started: +(s.started ?? 0) };
+	/* 刷写完成或失败后，后台脚本不再自动启动通话服务，
+	   让前端统一弹框让用户决定。preparing 超时兜底已经在 cmdScreen(status) 里处理。 */
+	if (dir == SCREEN_DIR && (phase == "done" || phase == "error")) o.svcStopped = true;
 	if (extra != null) for (let k in extra) o[k] = extra[k];
 	return o;
 }
@@ -4018,11 +4249,89 @@ function cmdScreen() {
 	   本机 available 只有几 MB，服务不停必然 OOM 死机。
 	   这里抢到单飞锁后由 upload 接手，锁一直持有到后台刷写结束。 */
 	if (act == "prep") {
+		/* 型号确认门禁：.tft 文件里没有型号明文（实测扫遍 ASCII 与 UTF-16
+		   都找不到 4832/K035 这类型号串，文件头 0x0C/0x0E 只有分辨率，
+		   而同分辨率存在多个不同型号），因此无法自动比对型号。
+		   改为由用户在界面上看着屏幕实际回报的型号手动确认；
+		   前端必须在请求里带 mok=1，否则拒绝启动，避免刷错型号把屏幕刷成砖。
+		   必须放在抢锁之前：抢到锁再拒绝会让锁残留 900 秒，界面卡在「正在进行」。 */
+		if (int(q.mok ?? 0) != 1) {
+			return fail("请先确认固件型号与屏幕型号一致");
+		}
 		if (inFlight("screenwrite", 900)) return fail("屏幕刷写正在进行，请稍后重试");
 		fwStopSvc();
-		screenStateWrite(SCREEN_STATE, { phase: "preparing", total: 0, got: 0, baud: 512000,
-			file: "", started: time(), error: "", fwver: "", model: "" });
-		return out({ ok: true, phase: "preparing", free: fwFreeKb() });
+		/* prep 阶段就把用户选的屏幕波特率记进状态：上传大文件要几十秒，
+		   期间前端会轮询 status，带着它页面才不会把选择框重置成默认值 */
+		let sb0 = +(q.sbaud ?? 115200);
+		if (sb0 != 9600 && sb0 != 19200 && sb0 != 38400 && sb0 != 57600 &&
+		    sb0 != 115200 && sb0 != 230400 && sb0 != 460800 && sb0 != 512000 &&
+		    sb0 != 921600) sb0 = 115200;
+		let xb0 = +(q.xbaud ?? 512000);
+		if (xb0 != 115200 && xb0 != 230400 && xb0 != 512000 && xb0 != 921600) xb0 = 512000;
+		screenStateWrite(SCREEN_STATE, { phase: "preparing", total: 0, got: 0, baud: xb0,
+			sbaud: sb0, file: "", started: time(), error: "", fwver: "", model: "" });
+		return out({ ok: true, phase: "preparing", sbaud: sb0, baud: xb0, free: fwFreeKb() });
+	}
+	/* setbaud：只改 STM32 屏幕口 UART2 + 落盘，屏幕本体速率不动。
+	   用于手动矫正 UART2 与屏幕失配的情况。
+	   只停 MMDVMHost 抢独占（它是唯一直接打开 /dev/ttyS1 的进程），避免并发读写
+	   ttyS1 导致状态错乱；NextionDriver 与 DMRGateway 都不停（台账 183）；
+	   成功后不自动启服务——前端弹确认框让用户决定。
+	   失败也必须恢复服务，否则设备一直停在停服状态。
+	   只读检查锁：屏幕刷写在跑时不能碰 ttyS1，但自己不抢锁（短操作，跑完就走）。 */
+	if (act == "setbaud") {
+		if (lockHeld("screenwrite", 900)) return fail("屏幕刷写正在进行，请稍后重试");
+		let b = +(q.baud ?? 0);
+		if (b != 9600 && b != 19200 && b != 38400 && b != 57600 &&
+		    b != 115200 && b != 230400 && b != 460800 && b != 512000 &&
+		    b != 921600) return fail("不支持的波特率");
+		fwStopSvc();
+		let r = null;
+		let okB = false;
+		try {
+			r = sh("/usr/bin/mmdvm-screen screenbaud " + b + " 2>&1");
+			okB = (r != null && match(r, /stage=screen_baud [0-9]+ ok/) != null);
+		} catch (e) { r = null; }
+		if (!okB) {
+			fwStartSvc();
+			return out({ ok: false, error: "设置失败：" + trim(r ?? "无输出"), baud: b });
+		}
+		/* 成功：把波特率持久化到 overlay，重启后开机脚本会用它对齐 UART2。
+		   服务保持停着，让前端弹确认框让用户决定要不要立即启动。 */
+		try { FS.writefile(SCREEN_BAUD_FILE, sprintf("%d", b) + "\n"); } catch (e) {}
+		return out({ ok: true, baud: b, log: trim(r), svcStopped: true });
+	}
+	/* probebaud：自动探测屏幕实际波特率。停服务独占 ttyS1 → mmdvm-screen model
+	   逐档扫 → 解析 probe_baud= 行 → 恢复服务。与 setbaud 不同，这里不写入任何配置，
+	   只把探测结果返回前端让用户确认后再决定要不要应用。 */
+	if (act == "probebaud") {
+		if (lockHeld("screenwrite", 900)) return fail("屏幕刷写正在进行，请稍后重试");
+		fwStopSvc();
+		let r = null;
+		let okP = false;
+		try {
+			r = sh("/usr/bin/mmdvm-screen model 2>&1");
+			okP = (r != null && match(r, /reply=comok/) != null);
+		} catch (e) { r = null; }
+		let baud = 0, model = "", fwver = 0;
+		if (okP && r != null) {
+			let mp = match(r, /probe_baud[= ]+([0-9]+)/);
+			/* 旧版 mmdvm-screen 在默认档 115200 直接命中时不打 probe_baud 行，
+			   此时兜底为默认档，避免合法 comok 被误判成解析失败 */
+			baud = (mp != null) ? +(mp[1] ?? 0) : 115200;
+			let rp = match(r, /comok [0-9]+,[0-9-]+,([^,]+),([0-9]+),/);
+			if (rp != null) {
+				model = trim(rp[1] ?? "");
+				fwver = +(rp[2] ?? 0);
+			}
+		}
+		/* 探测失败：屏幕无应答，必须把服务拉回来，否则设备一直停服。
+		   探测成功：保持停服状态，返回 svcStopped=true，前端弹框让用户决定。 */
+		if (!okP || baud == 0) {
+			fwStartSvc();
+			return out({ ok: false, error: (okP ? "无法解析探测结果" : "屏幕无应答，请检查屏幕是否连接"), raw: trim(r ?? "") });
+		}
+		return out({ ok: true, baud: baud, model: model, fwver: fwver, svcStopped: true });
 	}
 	/* cancel：上传失败或用户中途放弃时把刚停的服务拉回来，并释放单飞锁 */
 	if (act == "cancel") {
@@ -4034,6 +4343,13 @@ function cmdScreen() {
 		return out({ ok: true, phase: "" });
 	}
 	if (act != "upload") { drainStdin(); return fail("未知操作"); }
+	/* 型号确认门禁（与 prep 同一条规则）：直接调 upload 绕过 prep 也要拦住，
+	   否则用户误点重刷时可能在没确认型号的情况下把不匹配的固件写进屏幕。
+	   放在最前面，任何拒绝分支都不能遗留锁或停着的服务。 */
+	if (int(q.mok ?? 0) != 1) {
+		drainStdin();
+		return fail("请先确认固件型号与屏幕型号一致");
+	}
 	/* 锁已由 prep 抢到，这里不再抢，只校验流程确实走过 prep：
 	   跳过 prep 直接上传时服务还在跑，11MB 落 /tmp 必然 OOM 死机。
 	   拒收前必须把 body 读空，否则客户端只会看到连接重置。 */
@@ -4054,23 +4370,48 @@ function cmdScreen() {
 		inFlightDone("screenwrite");
 		return total;
 	}
-	/* 屏幕侧波特率固定 512000，不再由用户选择：
-	   实测 11MB 固件在 512000 下约 300 秒，115200 要 20 分钟以上。 */
-	let baud = 512000;
-	screenStateWrite(SCREEN_STATE, { phase: "writing", total: total, got: 0, baud: baud,
-		file: "fw.tft", started: time(), error: "", fwver: "", model: "" });
+	/* 刷写速率：由用户在界面上选择，缺省 512000（实测 11MB 固件约 4 分 46 秒，
+	   115200 要 18 分钟）。这是「传数据用的速率」，与屏幕固件自身跑多少无关。
+	   921600 需要 STM32 与 7628 两端分频都跟得上，失败会自动中止而不会刷坏，
+	   所以放开给用户选。 */
+	let baud = int(q.xbaud ?? 512000);
+	if (baud != 115200 && baud != 230400 && baud != 512000 && baud != 921600) baud = 512000;
+	/* 屏幕固件自身配置的波特率：由用户在界面上选择，.tft 工程里 Program.s 的
+	   baud= 是几就选几。刷完后 UART2 要跟到这一档，否则两端失配屏幕不应答。
+	   缺省 115200（与历史上大多数工程一致）。 */
+	let sbaud = int(q.sbaud ?? 115200);
+	if (sbaud != 9600 && sbaud != 19200 && sbaud != 38400 && sbaud != 57600 &&
+	    sbaud != 115200 && sbaud != 230400 && sbaud != 460800 && sbaud != 512000 &&
+	    sbaud != 921600) sbaud = 115200;
+	/* 记录用户选择的原始固件包文件名（落盘名仍是固定的 fw.tft）。
+	   浏览器只传 File.name，本身就是纯文件名；这里再剔掉路径分隔符与
+	   非可打印字符并限长，避免异常输入写进状态文件。 */
+	let fname = cleanFname(q.name ?? "");
+	let seg = split(fname, "%2F");
+	fname = seg[length(seg) - 1] ?? "";
+	seg = split(fname, "%5C");
+	fname = seg[length(seg) - 1] ?? "";
+	seg = split(fname, "/");
+	fname = seg[length(seg) - 1] ?? "";
+	/* /tmp 重启即清空，最近刷入的包名另存 overlay，重启后仍能在页面上看到。
+	   同时记下屏幕固件自身配置的波特率：开机脚本要靠它把 UART2 切到正确档位，
+	   否则屏幕跑 9600、UART2 停在 115200，整条链路失配屏幕不应答。 */
+	try { FS.writefile(SCREEN_LAST, sprintf("%J", { file: fname, at: time(), sbaud: sbaud }) + "\n"); } catch (e) {}
+	screenStateWrite(SCREEN_STATE, { phase: "writing", total: total, got: 0, baud: baud, sbaud: sbaud,
+		file: fname, started: time(), error: "", fwver: "", model: "" });
 	sh("rm -f " + sq(SCREEN_DIR + "/rc.txt") + " " + sq(SCREEN_DIR + "/log.txt") + " " + sq(SCREEN_DIR + "/model.txt"));
 	/* 刷完立刻回读屏幕固件信息：此刻服务还没起，ttyS1 独占，
 	   mmdvm-screen model 才能拿到 comok 应答。结果写 info.txt 供状态接口解析。
 	   屏幕刷完会自行重启，需要等它起来再问，所以先 sleep 再读，最多重试五次。
 	   刷完必须删掉 fw.tft：/tmp 是 tmpfs，11MB 会一直占着物理内存直到重启，
 	   本机 total 只有 122MB，留着这份文件会让后续操作再次陷入 OOM。 */
-	sh("( /usr/bin/mmdvm-screen flash " + sq(SCREEN_DIR + "/fw.tft") + " " + baud + " > " + sq(SCREEN_DIR + "/log.txt")
+	sh("( /usr/bin/mmdvm-screen flash " + sq(SCREEN_DIR + "/fw.tft") + " " + baud + " " + sbaud
+		+ " > " + sq(SCREEN_DIR + "/log.txt")
 		+ " 2>&1; echo $? > " + sq(SCREEN_DIR + "/rc.txt")
 		+ "; rm -f " + sq(SCREEN_DIR + "/fw.tft") + " " + sq(SCREEN_INFO)
-		+ "; for i in 1 2 3 4 5; do sleep 3; /usr/bin/mmdvm-screen model > " + sq(SCREEN_INFO) + " 2>&1"
+		+ "; for i in 1 2 3 4 5; do sleep 3; /usr/bin/mmdvm-screen model " + sbaud + " > " + sq(SCREEN_INFO) + " 2>&1"
 		+ "; grep -q 'reply=comok' " + sq(SCREEN_INFO) + " && break; done"
-		+ "; /etc/init.d/nextiondriver start >/dev/null 2>&1; /etc/init.d/mmdvmhost start >/dev/null 2>&1; /etc/init.d/dmrgateway start >/dev/null 2>&1"
+		+ "; echo " + sbaud + " > " + sq(SCREEN_BAUD_FILE)
 		+ "; rm -rf " + sq(lockDir("screenwrite")) + " ) </dev/null >/dev/null 2>&1 &");
 	return out({ ok: true, phase: "writing", total: total, baud: baud });
 }
@@ -4099,7 +4440,7 @@ function cmdDuplex() {
 		+ " /usr/bin/stm32flash -w " + sq(DUPLEX_DIR + "/fw.bin") + " -v -g 0x0 -b 115200 /dev/ttyS1"
 		+ " > " + sq(DUPLEX_DIR + "/log.txt") + " 2>&1; echo $? > " + sq(DUPLEX_DIR + "/rc.txt")
 		+ "; g " + GPIO_NRESET + " 0; sleep 1; g " + GPIO_NRESET + " 1;"
-		+ " /etc/init.d/nextiondriver start >/dev/null 2>&1; /etc/init.d/mmdvmhost start >/dev/null 2>&1; /etc/init.d/dmrgateway start >/dev/null 2>&1"
+		+ " /etc/init.d/mmdvmhost stop >/dev/null 2>&1; sleep 1; /etc/init.d/mmdvmhost start >/dev/null 2>&1"
 		+ "; rm -rf " + sq(lockDir("duplexwrite")) + " ) </dev/null >/dev/null 2>&1 &");
 	return out({ ok: true, phase: "writing", total: total });
 }
@@ -5088,7 +5429,7 @@ function cmdIds() {
 	out({
 		ok: true,
 		running: idsRunning(),
-		global: idsFileInfo("/etc/mmdvm/dashboard_ids.cache"),
+		global: idsFileInfo(ID_CACHE),
 		cn: idsFileInfo("/etc/mmdvm/ids-cn.csv"),
 	});
 }
@@ -5104,7 +5445,7 @@ function readOnlyPost() {
 		if (act == "scan_run") return (getenv("REMOTE_ADDR") ?? "") == "127.0.0.1";
 		return (act == "get" || act == "status" || act == "scan");
 	}
-	if (name == "ota" || name == "fw") {
+	if (name == "fw") {
 		let act = qs().act ?? "info";
 		return (act == "info" || act == "check");
 	}
@@ -5123,6 +5464,30 @@ if (name == "wifi") {
 	cmdLuci();
 } else if (name == "status") {
 	out(cmdStatus());
+} else if (name == "screeninfo") {
+	/* 实时探测屏幕：走 NextionDriver dashboard pty → 0x82 仪表盘通道 → STM32 → 屏幕
+	   整个链路不依赖 logread 里的旧日志，不重启任何服务。
+	   /usr/bin/screen-info 自己带了 poll 超时（默认 3s），ucode sh() 会等它。 */
+	let siRaw = trim(sh("/usr/bin/screen-info 2>&1"));
+	let si = null;
+	try { si = json(siRaw); } catch (e) { si = null; }
+	if (type(si) != "object") si = null;
+	if (si != null && si.ok) {
+		/* 回写 BOARDINFO，让下次 status 也能拿到最新的 screen/screenfw */
+		try {
+			let cur = json(FS.readfile(BOARDINFO) ?? "");
+			if (type(cur) != "object") cur = {};
+			cur.screen = trim(sprintf("%s", si.screen ?? cur.screen ?? ""));
+			cur.screenfw = trim(sprintf("%s", si.screenfw ?? cur.screenfw ?? ""));
+			cur.flashKb = +(si.flashKb ?? cur.flashKb ?? 0) || 0;
+			cur.t = time();
+			writeCache(BOARDINFO, cur);
+		} catch (e) {}
+		out({ ok: true, screen: si.screen ?? "", screenfw: si.screenfw ?? "",
+		      flashKb: +(si.flashKb ?? 0) || 0 });
+	} else {
+		out({ ok: false, error: (si != null) ? (si.error ?? "probe failed") : "probe tool unavailable" });
+	}
 } else if (name == "services") {
 	if (method == "POST") {
 		let q = qs();
@@ -5137,25 +5502,15 @@ if (name == "wifi") {
 		if (s == null) fail("未知服务");
 		else if (act != "start" && act != "stop" && act != "restart" && act != "enable" && act != "disable") fail("未知操作");
 		else {
-			if (act == "restart" && (q.auto ?? "") == "1") {
-				/* 按工作模式编排重启：直连只重启 MMDVMHost 并停止 DMRGateway；网关模式重启两者；未运行则启动 */
-				let mi = ini(INI_DIR + "MMDVM.ini") ?? {};
-				let net = mi["DMR Network"] ?? {};
-				let direct = ((net.Type ?? "Gateway") == "Direct");
-				let msgs = "";
-				let docmd = (k, a) => sh("/etc/init.d/" + k + " " + a + " >/dev/null 2>&1");
-				let onoff = (p) => length(trim(sh("pidof " + p + " 2>/dev/null"))) > 0;
-				if (direct) docmd("dmrgateway", "stop");
-				else {
-					let gwon = onoff("DMRGateway");
-					docmd("dmrgateway", gwon ? "restart" : "start");
-					msgs = "DMRGateway " + (gwon ? "restarted" : "started");
-				}
-				let hwon = onoff("MMDVMHost");
-				docmd("mmdvmhost", hwon ? "restart" : "start");
-				msgs = (length(msgs) ? msgs + "; " : "") + "MMDVMHost " + (hwon ? "restarted" : "started");
-				if (direct) msgs = msgs + "; DMRGateway stopped";
-				out({ ok: true, output: msgs });
+			if (act == "restart" && (q.auto ?? "") == "1" && key == "mmdvmhost") {
+				/* 2026-12-19（台账 183）：用户最终方案 = 重启 MMDVMHost 只动 MMDVMHost，
+				   NextionDriver 和 DMRGateway 都不停不重启。仪表盘「重启服务」入口
+				   （svcAction(..., auto=true)）统一走这里，不再联动 DMRGateway。
+				   仅对 mmdvmhost 生效；改 DMRGateway.ini 后的重启仍走下面的通用分支，
+				   只重启 DMRGateway 自己。 */
+				let hwon = length(trim(sh("pidof MMDVMHost 2>/dev/null"))) > 0;
+				sh("/etc/init.d/mmdvmhost " + (hwon ? "restart" : "start") + " >/dev/null 2>&1");
+				out({ ok: true, output: "MMDVMHost " + (hwon ? "restarted" : "started") });
 			} else {
 				let rc = trim(sh("/etc/init.d/" + key + " " + act + " 2>&1"));
 				out({ ok: true, output: rc });
@@ -5192,8 +5547,6 @@ if (name == "wifi") {
 		if (c == null) fail("文件不存在");
 		else out({ ok: true, content: c });
 	}
-} else if (name == "ota") {
-	cmdOta();
 } else if (name == "fw") {
 	cmdFw();
 } else if (name == "screen") {
@@ -5362,14 +5715,57 @@ if (name == "wifi") {
 			if (length(udpPort) && match(udpPort, /^[0-9]{1,5}$/))
 				setIniSec(f, "Modem", "ModemPort", udpPort);
 
-			/* V1.00 起只支持串口屏：屏幕固定为 Nextion，
-			   端口固定指向 NextionDriver 的虚拟串口，由 NextionDriver 以 modem 模式
-			   经 MMDVMHost 的透传通道驱动接在 STM32 UART2 上的屏幕。
-			   基础配置不再允许改屏幕类型/端口。 */
-			setIniSec(f, "General", "Display", "Nextion");
-			setIniSec(f, "Nextion", "Port", "/dev/ttyNextionDriver");
+			/* 屏幕类型 → [General] Display；屏幕端口 → 对应屏幕段的 Port（[Nextion]/[OLED]）。
+			   HD44780 / OLED 不用串口，端口留空，改由 I2C 总线 + 地址描述。
+			   MMDVMHost 的 Display 只认 "OLED"，型号写在 [OLED] Type，
+			   所以前端选的 OLED Type3/Type6 要拆成 Display=OLED + Type=3/6。 */
+			let scrType = trim(d.screenType ?? "");
+			if (length(scrType) && match(scrType, /^(Nextion|HD44780|OLED Type3|OLED Type6|None)$/) == null) {
+				fail("屏幕类型不合法"); return;
+			}
+			let scrIsOled = (scrType == "OLED Type3" || scrType == "OLED Type6");
+			if (scrIsOled) {
+				setIniSec(f, "General", "Display", "OLED");
+				setIniSec(f, "OLED", "Type", (scrType == "OLED Type6") ? "6" : "3");
+			} else if (length(scrType)) {
+				setIniSec(f, "General", "Display", scrType);
+			}
+			let curDisp = length(scrType) ? (scrIsOled ? "OLED" : scrType)
+				: ((ini(f)["General"] ?? {}).Display ?? "");
+			let scrIsI2C = (curDisp == "HD44780" || curDisp == "OLED");
+			let portSec = dispSectionFor(curDisp);
+			let sp = trim(d.screenPort ?? "");
+			/* Modem：屏幕接在调制解调器的第二串口，MMDVMHost 只认小写 modem */
+			let spModem = (lc(sp) == "modem");
+			if (scrIsI2C) {
+				/* I2C 屏没有串口端口 */
+			} else if (length(sp) && (spModem || match(sp, /^\/[A-Za-z0-9._\/-]+$/))) {
+				if (portSec == null) { fail("当前屏幕类型没有端口可写"); return; }
+				setIniSec(f, portSec, "Port", spModem ? "modem" : sp);
+			} else if (length(sp)) {
+				fail("屏幕端口格式不合法"); return;
+			} else if (portSec != null) {
+				delIniSec(f, portSec, "Port");
+			}
 			/* 旧版本写错的 [Display] 段一并清理 */
 			delIniSec(f, "Display", "Port");
+
+			/* I2C 总线号 → uci（init 脚本转成 MMDVM_I2C_BUS） */
+			let i2cBusVal = trim(d.i2cBus ?? "");
+			if (scrIsI2C && length(i2cBusVal)) {
+				if (match(i2cBusVal, /^[0-9]{1,2}$/) == null) { fail("I2C 总线号应为数字"); return; }
+				sh("uci set mmdvmhost.main.i2c_bus='" + i2cBusVal + "' && uci commit mmdvmhost");
+			}
+			/* I2C 地址：HD44780 写 ini；OLED 无对应 ini 键，改写 uci（init 转成环境变量给驱动） */
+			let screenAddr = trim(d.screenAddr ?? "");
+			if (scrIsI2C && length(screenAddr)) {
+				if (match(screenAddr, /^0[xX][0-9A-Fa-f]{2}$/) == null) { fail("I2C 地址应写成 0x27 这样的两位十六进制"); return; }
+				let addrVal = "0x" + lc(substr(screenAddr, 2));
+				if (curDisp == "HD44780")
+					setIniSec(f, "HD44780", "I2CAddress", addrVal);
+				else
+					sh("uci set mmdvmhost.main.oled_i2c_addr='" + addrVal + "' && uci commit mmdvmhost");
+			}
 
 			/* DMR ID 1~5（含 ESSID）保存到 dashboard.json；只把 DMR ID 1 写入 MMDVM.ini */
 			setIniSec(f, "DMR", "Id", ids[0].id + ids[0].essid);

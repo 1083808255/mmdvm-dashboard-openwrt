@@ -1,0 +1,20 @@
+--- a/drivers/tty/serial/8250/8250_mtk.c
++++ b/drivers/tty/serial/8250/8250_mtk.c
+@@ -582,6 +582,17 @@
+ 	if (err)
+ 		goto err_pm_disable;
+ 
++	/* Honour the DT "serialN" alias so the port number matches the device
++	 * tree ordering (e.g. serial1 = uart1). Without this the 8250 core
++	 * hands out the lowest free line, which lets uart1 grab ttyS0 ahead
++	 * of uartlite and shifts every following port. */
++	{
++		int alias_line = of_alias_get_id(pdev->dev.of_node, "serial");
++
++		if (alias_line >= 0)
++			uart.port.line = alias_line;
++	}
++
+ 	data->line = serial8250_register_8250_port(&uart);
+ 	if (data->line < 0) {
+ 		err = data->line;

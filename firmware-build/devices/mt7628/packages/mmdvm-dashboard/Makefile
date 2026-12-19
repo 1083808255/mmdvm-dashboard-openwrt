@@ -33,7 +33,7 @@ endef
 define Build/Compile
 endef
 
-DASH_ENDPOINTS:=auth basic calibration configs duplex fw ids lastheard lhclear live livecfg log luci ota page ports screen services status system tg wifi xlxhosts
+DASH_ENDPOINTS:=auth basic calibration configs duplex fw ids lastheard lhclear live livecfg log luci page ports screen screeninfo services status system tg wifi xlxhosts
 
 define Package/mmdvm-dashboard/install
 	$(INSTALL_DIR) $(1)/www-dash/api
@@ -51,13 +51,17 @@ define Package/mmdvm-dashboard/install
 	$(INSTALL_BIN) $(PKG_BUILD_DIR)/usr/bin/mmdvm-dashboard-bc-guard $(1)/usr/bin/mmdvm-dashboard-bc-guard
 	$(INSTALL_BIN) $(PKG_BUILD_DIR)/usr/bin/mmdvm-wifi-select $(1)/usr/bin/mmdvm-wifi-select
 	$(INSTALL_BIN) $(PKG_BUILD_DIR)/usr/bin/mmdvm-boardinfo $(1)/usr/bin/mmdvm-boardinfo
+	$(INSTALL_BIN) $(PKG_BUILD_DIR)/usr/bin/mmdvm-memguard $(1)/usr/bin/mmdvm-memguard
+	$(INSTALL_BIN) $(PKG_BUILD_DIR)/usr/bin/mmdvm-linkguard $(1)/usr/bin/mmdvm-linkguard
 	$(INSTALL_DIR) $(1)/etc/init.d
 	$(INSTALL_BIN) $(PKG_BUILD_DIR)/etc/init.d/mmdvm-ids $(1)/etc/init.d/mmdvm-ids
 	$(INSTALL_BIN) $(PKG_BUILD_DIR)/etc/init.d/mmdvm-ch341 $(1)/etc/init.d/mmdvm-ch341
 	$(INSTALL_BIN) $(PKG_BUILD_DIR)/etc/init.d/mmdvm-wifi-guard $(1)/etc/init.d/mmdvm-wifi-guard
+	$(INSTALL_BIN) $(PKG_BUILD_DIR)/etc/init.d/mmdvm-memguard $(1)/etc/init.d/mmdvm-memguard
 	$(INSTALL_DIR) $(1)/etc/uci-defaults
 	$(INSTALL_BIN) $(PKG_BUILD_DIR)/etc/uci-defaults/84-mmdvm-rootpass $(1)/etc/uci-defaults/84-mmdvm-rootpass
 	$(INSTALL_BIN) $(PKG_BUILD_DIR)/etc/uci-defaults/85-mmdvm-wifi-base $(1)/etc/uci-defaults/85-mmdvm-wifi-base
+	$(INSTALL_BIN) $(PKG_BUILD_DIR)/etc/uci-defaults/86-mmdvm-memguard $(1)/etc/uci-defaults/86-mmdvm-memguard
 	$(INSTALL_BIN) $(PKG_BUILD_DIR)/etc/uci-defaults/87-mmdvm-sysupgrade-keep $(1)/etc/uci-defaults/87-mmdvm-sysupgrade-keep
 	$(INSTALL_BIN) $(PKG_BUILD_DIR)/etc/uci-defaults/88-mmdvm-firewall-forward $(1)/etc/uci-defaults/88-mmdvm-firewall-forward
 	$(INSTALL_BIN) $(PKG_BUILD_DIR)/etc/uci-defaults/89-mmdvm-dashboard-bc $(1)/etc/uci-defaults/89-mmdvm-dashboard-bc

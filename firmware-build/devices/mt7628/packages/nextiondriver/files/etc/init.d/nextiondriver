@@ -14,6 +14,29 @@ start_service() {
 		return 0
 	}
 
+	# 只在 MMDVMHost 的屏幕端口指向 NextionDriver 虚拟串口时启动。
+	# 屏幕端口选了别的（/dev/ttyS1、modem 等）时，MMDVMHost 启动流程会把
+	# NextionDriver 停掉；开机阶段这里也直接跳过，避免无用进程常驻。
+	local config port
+	config="/etc/mmdvm/MMDVM.ini"
+	[ -f "$config" ] || {
+		logger -t nextiondriver "MMDVM.ini not found, skip start"
+		return 0
+	}
+	port="$(awk -F= '
+		/^\[Nextion\]/ { f=1; next }
+		/^\[/ { f=0 }
+		f && $1 == "Port" { p=$2 }
+		END { gsub(/[ \t\r]/, "", p); print p }
+	' "$config" 2>/dev/null)"
+	case "$port" in
+		*/ttyNextionDriver|ttyNextionDriver) ;;
+		*)
+			logger -t nextiondriver "screen port '$port' is not NextionDriver, skip start"
+			return 0
+			;;
+	esac
+
 	# -d 只关掉自己 fork 成后台进程（procd 已负责守护），不加的话 procd 会立刻认为进程退出
 	# -c/-C 分别指定 MMDVM.ini 与 NextionDriver.ini
 	procd_open_instance

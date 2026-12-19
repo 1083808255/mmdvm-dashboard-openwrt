@@ -20,7 +20,18 @@ WORKDIR=${WORKDIR:-$HOME/openwrt-23.05.6-hlk7628}
 SCRIPT_DIR=$(cd "$(dirname "$0")" && pwd)
 JOBS=${JOBS:-8}
 STAMP=$(date +%Y%m%d-%H%M)
-OUTDIR=${OUTDIR:-$HOME/firmware-out/hlk7628-$STAMP}
+# 版本线：V1.xx 是热点集成盒子，V0.6xx 是单模块。两条线的构建产物目录、OTA 目录、
+# 清单文件名、release tag 全部独立，互不覆盖、互不通过 OTA 升级。
+FWV_EARLY=$(tr -d ' \t\r\n' < "$SCRIPT_DIR/VERSION" 2>/dev/null || true)
+case "$FWV_EARLY" in
+	V1.*) FW_LINE=v1 ;;
+	*)    FW_LINE="" ;;
+esac
+if [ -n "$FW_LINE" ]; then
+	OUTDIR=${OUTDIR:-$HOME/firmware-out/hlk7628-$FW_LINE-$STAMP}
+else
+	OUTDIR=${OUTDIR:-$HOME/firmware-out/hlk7628-$STAMP}
+fi
 TARGET_BIN=bin/targets/ramips/mt76x8
 
 die() {
@@ -85,6 +96,14 @@ done
 rm -rf "$WORKDIR/package/mmdvm-dashboard"
 cp -a "$SCRIPT_DIR/packages/mmdvm-dashboard" "$WORKDIR/package/mmdvm-dashboard"
 
+# 包源码是 cp -a 过来的，时间戳沿用源文件的 mtime。如果源文件内容变了但 mtime
+# 比 build_dir 里的 .built 早（本地编辑后没重新保存、或从别处拷来），OpenWrt 会
+# 认为不需要重编，产物里一直留着旧二进制——实测 mmdvm-screen.c 改了 NX_CHUNK 后
+# 连续两次构建出的镜像 sha256 完全相同。这里直接清掉 build_dir，逼它重新编译。
+for p in mmdvmhost dmrgateway dmrstream mmdvm-board-7628 air780e-monitor nextiondriver mmdvm-dashboard; do
+	rm -rf "$WORKDIR"/build_dir/target-*/"$p" "$WORKDIR"/build_dir/target-*/"$p"-*
+done
+
 echo "==> 生成整机固件版本号"
 # 固件版本与仪表盘版本保持一致（如 V0.607）
 FWV=$(tr -d ' \t\r\n' < "$SCRIPT_DIR/VERSION" 2>/dev/null || true)
@@ -101,23 +120,61 @@ cat > "$WORKDIR/files/etc/sysupgrade.conf" <<'SYSKEEP'
 ## 整机 OTA 升级时保留的用户配置
 /etc/mmdvm/dashboard.json
 /etc/mmdvm/livecfg.json
-/etc/mmdvm/dashboard-ota.json
 /etc/mmdvm/MMDVM.ini
 /etc/mmdvm/DMRGateway.ini
 /etc/NextionDriver.ini
-## NextionDriver 的组列表与用户库：groups.txt 由 ipk 提供但会被 overlay 覆盖删除，
-## users.csv 是 17MB 的呼号库，重建要重新下载，必须保留
+## NextionDriver 的组列表：groups.txt 由 ipk 提供但会被 overlay 覆盖删除，必须保留。
+## 呼号库不再放这里：MMDVMHost / NextionDriver / 仪表盘统一读 /etc/mmdvm/ 下的
+## ids-world.csv 与 ids-cn.csv，见下面三项。
 /etc/NextionDriver/groups.txt
-/etc/NextionDriver/users.csv
-## 呼号库（约 10.4MB）：重建代价极高，保留
-/etc/mmdvm/dashboard_ids.cache
+## 呼号库（约 22.6MB）：重建代价极高，保留
+/etc/mmdvm/ids-world.csv
 /etc/mmdvm/dashboard_ids_by_call
 /etc/mmdvm/ids-cn.csv
+## 最近刷入的串口屏固件包名（页面显示用，几字节）
+/etc/mmdvm/screen-last.json
 SYSKEEP
 
 echo "==> 应用 DTS"
 cp "$SCRIPT_DIR/targets/mt7628an_hilink_hlk-7628n.dts" \
 	"$WORKDIR/target/linux/ramips/dts/mt7628an_hilink_hlk-7628n.dts"
+
+# ---- 8250_mtk 启用（uart1 支持 921600）----
+# uart1 默认由 of_serial 驱动，最高只到 115200 档位无法整数分频到 921600。
+# 改用 8250_mtk 才能用 MTK 扩展寄存器（HIGHS + 256 分频基数）实现 921600。
+# 三处改动 + 三个内核 patch 缺一不可，缺任一项会 probe 失败或整机变砖：
+#   970 Kconfig 放开 RALINK 依赖（否则 8250_mtk 根本不会编进内核）
+#   971 DEBUG0 忙等加超时（MT7628 上该寄存器恒为非零，原代码死循环导致变砖）
+#   972 按 DT serialN 别名分配端口号（否则 uart1 抢占 ttyS0，/dev/ttyS1 错位）
+echo "==> 应用 8250_mtk 内核 patch"
+for p in 970-serial-8250-mtk-fix.patch \
+         971-serial-8250-mtk-debug0-timeout.patch \
+         972-serial-8250-mtk-of-alias-line.patch; do
+	cp "$SCRIPT_DIR/targets/kernel-patches-5.15/$p" \
+		"$WORKDIR/target/linux/ramips/patches-5.15/$p"
+done
+
+echo "==> uart1 compatible 改为 mediatek,mt6577-uart"
+# 注意：dtsi 里 uartlite / uart1 / uart2 三处 compatible 都是 "ns16550a"，
+# 只能改 uart1 节点内那一处，否则 uartlite 与 console 用的 uart2 也会被抢走。
+DTSI="$WORKDIR/target/linux/ramips/dts/mt7628an.dtsi"
+if ! grep -q 'mediatek,mt6577-uart' "$DTSI"; then
+	awk '
+		/uart1: uart1@d00/ { in_uart1 = 1 }
+		in_uart1 && /compatible = "ns16550a";/ {
+			sub(/"ns16550a";/, "\"mediatek,mt6577-uart\", \"ns16550a\";")
+			in_uart1 = 0
+		}
+		{ print }
+	' "$DTSI" > "$DTSI.new"
+	mv "$DTSI.new" "$DTSI"
+fi
+[ "$(grep -c 'mediatek,mt6577-uart' "$DTSI")" = "1" ] || die "dtsi uart1 compatible 改动数量异常"
+
+echo "==> 内核配置启用 CONFIG_SERIAL_8250_MT6577"
+KCFG="$WORKDIR/target/linux/ramips/mt76x8/config-5.15"
+grep -qx 'CONFIG_SERIAL_8250_MT6577=y' "$KCFG" || echo 'CONFIG_SERIAL_8250_MT6577=y' >> "$KCFG"
+grep -qx 'CONFIG_SERIAL_8250_MT6577=y' "$KCFG" || die "config-5.15 未写入 8250_MT6577"
 
 # 复位键长按 10 秒恢复出厂。
 # 不能放进 ipk：/etc/rc.button/reset 由 base-files 提供，opkg 会报文件冲突。
@@ -234,29 +291,53 @@ for p in mmdvmhost dmrgateway mmdvm-dashboard dmrstream mmdvm-board-7628 air780e
 	cp "$TARGET_BIN"/packages/${p}_*.ipk "$OUTDIR"/ 2>/dev/null || true
 	cp bin/packages/mipsel_24kc/*/${p}_*.ipk "$OUTDIR"/ 2>/dev/null || true
 done
+
+# V1.xx 走独立清单名、独立 release tag（fw-v1-<版本>）、独立发布镜像名
+# （7628-v1-V<版本>-…），与单模块 V0.6xx 的 fw-hilink_hlk-7628n.json /
+# fw-<版本> / 7628-V<版本>-… 完全分开，两边同名文件不会互相覆盖。
+# 只认 openwrt-* 原厂名，避免重复构建时把上一轮复制出的 7628-v1-* 当成源
+FW_BIN=$(ls "$OUTDIR"/openwrt-*sysupgrade*.bin 2>/dev/null | head -1 || true)
+if [ -n "$FW_BIN" ] && [ -n "$FW_LINE" ]; then
+	PUB_NAME="7628-$FW_LINE-$FWV-squashfs-sysupgrade.bin"
+	cp -f "$FW_BIN" "$OUTDIR/$PUB_NAME"
+	FW_BIN="$OUTDIR/$PUB_NAME"
+fi
 (
 	cd "$OUTDIR"
 	sha256sum * > SHA256SUMS
 )
 
 echo "==> 生成整机 OTA 清单"
-FW_BIN=$(ls "$OUTDIR"/*sysupgrade*.bin 2>/dev/null | head -1 || true)
 if [ -n "$FW_BIN" ]; then
 	FW_SIZE=$(wc -c < "$FW_BIN" | tr -d ' ')
 	FW_SHA=$(sha256sum "$FW_BIN" | awk '{print $1}')
 	FW_NAME=$(basename "$FW_BIN")
-	cat > "$OUTDIR/fw-hilink_hlk-7628n.json" <<EOF
+	if [ -n "$FW_LINE" ]; then
+		MANIFEST="fw-hilink_hlk-7628n-$FW_LINE.json"
+		TAG="fw-$FW_LINE-$FWV"
+	else
+		MANIFEST="fw-hilink_hlk-7628n.json"
+		TAG="fw-$FWV"
+	fi
+	cat > "$OUTDIR/$MANIFEST" <<EOF
 {
   "version": "$FWV",
   "versionName": "$FWV",
   "board": "hilink,hlk-7628n",
   "target": "ramips/mt76x8",
-  "url": "https://gitee.com/xyinmaster/mmdvm-openwrt-ota/releases/download/fw-$FWV/$FW_NAME",
+  "url": "https://gitee.com/xyinmaster/mmdvm-openwrt-ota/releases/download/$TAG/$FW_NAME",
   "sha256": "$FW_SHA",
   "size": $FW_SIZE,
   "notes": "HLK-7628N 整机固件 $FWV"
 }
 EOF
+	if [ -n "$FW_LINE" ]; then
+		echo "==> 本次为 V1 集成盒子线：清单 $MANIFEST 发布到 OTA 仓库 fw-v1/ 目录"
+		echo "    Release tag: $TAG，附件名: $FW_NAME"
+	else
+		echo "==> 本次为单模块线：清单 $MANIFEST 发布到 OTA 仓库 fw/ 目录"
+		echo "    Release tag: $TAG，附件名: $FW_NAME"
+	fi
 fi
 
 ls -lh "$OUTDIR"

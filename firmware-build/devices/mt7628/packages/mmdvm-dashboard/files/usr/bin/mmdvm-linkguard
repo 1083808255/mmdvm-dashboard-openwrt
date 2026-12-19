@@ -1,0 +1,158 @@
+#!/bin/sh
+# mmdvm-linkguard — 确保 MMDVMHost 连着的 Nextion pty 链路是活的
+#
+# 2026-12-19 排障结论（台账 182）：
+#   1) errno=5 的真实机制是「NextionDriver 重启换了新 pty，MMDVMHost 还拿着旧节点」：
+#      NextionDriver 每次启动都会 posix_openpt 新开 /dev/pts/N 并重建 /dev/ttyNextionDriver，
+#      旧节点随即变 (deleted)，MMDVMHost 对它的 write() 被内核回 EIO，日志无限刷
+#      "Error returned from write(), errno=5"。所以任何一个进程重启都必须两个一起重启。
+#   2) 原 mmdvmhost.init 的守卫只在「NextionDriver 没在跑 或 /dev/ttyNextionDriver 不存在」
+#      时才拉 NextionDriver：NextionDriver 先 respawn 完（symlink 已重建、进程在跑），
+#      MMDVMHost 后 respawn 时守卫认为一切正常直接放行，结果新 MMDVMHost 一启动就打开
+#      已无人服务的 pty 写，直接 EIO。这就是「守护反而让故障精准复发」的原因。
+#
+# 本脚本把判断改成两层，任何一层不满足就整套重启链路（先停 NextionDriver → 再认干净节点）：
+#   A. MMDVMHost 打开它的虚拟串口时用的真实节点（/proc/PID/fd/N 的 readlink，如 /dev/pts/3）
+#      必须等于 NextionDriver 的 symlink 目标（readlink /dev/ttyNextionDriver）；
+#   B. 该节点在 /proc/<NextionDriver pid>/fd 里仍然存在（没变成 (deleted)）。
+# 两者都过 = 链路健康，什么都不做；否则 = 链路已脱节，restart 两个服务（先 NextionDriver 后 MMDVMHost）。
+#
+# 用法：
+#   mmdvm-linkguard           判活 + 必要时修复，有输出时返回 0（修了），1（没修/健康）
+#   mmdvm-linkguard --check   只判活不修，健康 rc=0，异常 rc=1（供 init / 调试）
+#   mmdvm-linkguard --force   无条件整套重启（供人工/排障强制修复用；2026-12-19 台账 183
+#                             起 mmdvmhost.init 的启停路径已不再调用它，避免启动 MMDVMHost
+#                             时把正在跑的 NextionDriver 换 PID）
+
+ND_INIT=/etc/init.d/nextiondriver
+MH_INIT=/etc/init.d/mmdvmhost
+LINK=/dev/ttyNextionDriver
+CONF=/etc/mmdvm/MMDVM.ini
+
+log() {
+	logger -t mmdvm-linkguard "$*"
+	echo "mmdvm-linkguard: $*"
+}
+
+nd_pid() {
+	for p in $(pidof NextionDriver 2>/dev/null); do
+		echo "$p"
+		return 0
+	done
+	return 1
+}
+
+mh_pid() {
+	for p in $(pidof MMDVMHost 2>/dev/null); do
+		echo "$p"
+		return 0
+	done
+	return 1
+}
+
+# MMDVMHost 是不是跑在需要 NextionDriver 的配置下（[Nextion] Port 指向虚拟串口）
+needs_nd() {
+	[ -f "$CONF" ] || return 1
+	awk -F= '
+		/^\[Nextion\]/ { f=1; next }
+		/^\[/ { f=0 }
+		f && $1 == "Port" { p=$2 }
+		END {
+			gsub(/[ \t\r]/, "", p)
+			print (p ~ /ttyNextionDriver/) ? "1" : "0"
+		}' "$CONF" 2>/dev/null | grep -q '^1$'
+}
+
+# 把 MMDVMHost 打开的虚拟串口解析成真实节点
+mh_node() {
+	for fd in /proc/"$1"/fd/*; do
+		t=$(readlink "$fd" 2>/dev/null || true)
+		case "$t" in
+			/dev/pts/*) echo "$t"; return 0 ;;
+		esac
+	done
+	return 1
+}
+
+# 真实节点在 NextionDriver 的 fd 表里还在（不是 (deleted)）
+nd_has_node() {
+	[ -n "$2" ] || return 1
+	for fd in /proc/"$1"/fd/*; do
+		t=$(readlink "$fd" 2>/dev/null || true)
+		[ "$t" = "$2" ] && return 0
+	done
+	return 1
+}
+
+# 判活：返回 0=健康，1=需要修复（并打印原因）
+check_healthy() {
+	if ! needs_nd; then
+		return 0
+	fi
+
+	local nd mh node target
+	nd=$(nd_pid) || { echo "NextionDriver 未运行"; return 1; }
+	mh=$(mh_pid) || { echo "MMDVMHost 未运行"; return 1; }
+
+	target=$(readlink "$LINK" 2>/dev/null || true)
+	[ -n "$target" ] || { echo "$LINK 不存在或为空"; return 1; }
+	[ -e "$LINK" ] || { echo "$LINK 指向的 $target 不存在"; return 1; }
+
+	node=$(mh_node "$mh") || { echo "MMDVMHost(pid $mh) 没打开任何 /dev/pts 节点"; return 1; }
+	[ "$node" = "$target" ] || { echo "MMDVMHost(pid $mh) 用 $node ≠ $LINK -> $target（pty 已换，脱节）"; return 1; }
+	nd_has_node "$nd" "$node" || { echo "MMDVMHost 用的 $node 不在 NextionDriver(pid $nd) 的 fd 里（旧节点已删）"; return 1; }
+	return 0
+}
+
+restart_chain() {
+	# 顺序不能反：先让 NextionDriver 停掉旧 pty 并清 symlink，再整套重启
+	# （NextionDriver 先起、MMDVMHost 后起，后者打开的就是新节点）
+	#
+	# 防止递归：/etc/init.d/mmdvmhost 的 start_service() 在「MMDVMHost 没在跑」时
+	# 会回调本脚本 --force。本函数若再由 init 起 MMDVMHost（start/restart）就会死循环
+	# （实测一次修复 fork 出几十层 linkguard 各自 sleep 卡死，负载飙升）。
+	# 约定：
+	#   keep_mh=1（--force，由 mmdvmhost.init 冷启时调用）：只停干净 + 起 NextionDriver，
+	#     MMDVMHost 留给 init 在回调返回后自己 procd_open_instance 拉起。
+	#   keep_mh=0（本脚本独立执行，发现脱节自愈）：随后用 MMDVM_LINKGUARD_BYPASS=1
+	#     回调 mmdvmhost.init start，init 见到 BYPASS 直接跳过守卫分支（不再回调用本脚本）。
+	#   实际两处都不再直接调 /etc/init.d/mmdvmhost restart。
+	local keep_mh="${1:-0}"
+	ubus call service delete '{"name":"mmdvmhost"}' >/dev/null 2>&1
+	ubus call service delete '{"name":"nextiondriver"}' >/dev/null 2>&1
+	$MH_INIT stop >/dev/null 2>&1
+	$ND_INIT stop >/dev/null 2>&1
+	sleep 1
+	killall -9 MMDVMHost >/dev/null 2>&1
+	killall -9 NextionDriver >/dev/null 2>&1
+	sleep 1
+	$ND_INIT start >/dev/null 2>&1
+	sleep 2
+	if [ "$keep_mh" != "1" ]; then
+		MMDVM_LINKGUARD_BYPASS=1 $MH_INIT start >/dev/null 2>&1
+		sleep 2
+	fi
+}
+
+case "${1:-}" in
+	--check)
+		why=$(check_healthy) && exit 0
+		log "异常: $why"
+		exit 1
+		;;
+	--force)
+		needs_nd || exit 0
+		log "强制重启链路（NextionDriver + MMDVMHost）"
+		# 本分支由 mmdvmhost.init 在冷启/重启时调用：它随后会用 procd 起 MMDVMHost，
+		# 所以只停干净 + 起 NextionDriver，不再自己起 MMDVMHost（否则递归）
+		restart_chain 1
+		exit 0
+		;;
+	*)
+		needs_nd || exit 0
+		why=$(check_healthy) && exit 1
+		log "链路脱节，整套重启: $why"
+		restart_chain 0
+		exit 0
+		;;
+esac

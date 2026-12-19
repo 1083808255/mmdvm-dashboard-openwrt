@@ -1,0 +1,44 @@
+--- a/Modem.cpp
++++ b/Modem.cpp
+@@ -87,6 +87,14 @@
+ 
+ const unsigned char MMDVM_SERIAL_DATA = 0x80U;
+ 
++/* 0x82：仪表盘通道。STM32 常态把屏幕所有主动上报（触摸事件、配置页回传、
++   get 应答）封成 0x82 上行，与 MMDVMHost 自己下发的 0x80 显示数据彻底分开。
++   这里只做转发：连同类型字节原样塞进 m_rxTransparentData，由
++   readTransparentData() 交给 transparentSocket 送往 NextionDriver 的 33222 端口。
++   下行方向不用改：0x82 & 0xE0 == 0x80，writeTransparentData() 的
++   sendFrameType 过滤会原样放过。 */
++const unsigned char MMDVM_DASH_DATA   = 0x82U;
++
+ const unsigned char MMDVM_TRANSPARENT = 0x90U;
+ const unsigned char MMDVM_QSO_INFO    = 0x91U;
+ 
+@@ -841,6 +849,26 @@
+ 				}
+ 				break;
+ 
++			/* 0x82：仪表盘通道上行。STM32 在常态把屏幕所有主动上报
++			   （触摸事件、配置页回传、get 应答）封成 0x82 发上来。
++			   这里连同类型字节原样塞进 m_rxTransparentData，由
++			   readTransparentData() 经 transparentSocket 送到
++			   NextionDriver 的 33222 端口。保留首字节 0x82 让
++			   NextionDriver 能认出通道；不做 FF FF FF 切包——STM32 侧
++			   是按串口读取块封帧的，一条指令可能跨两帧，切包由
++			   NextionDriver 的累积缓冲负责。
++			   m_offset 在 readFrame() 末尾被置为 3 或 4，所以
++			   m_offset-1 正好是类型字节的位置。 */
++			case MMDVM_DASH_DATA: {
++					if (m_trace)
++						CUtils::dump(1U, "RX Dashboard Data", m_buffer, m_length);
++
++					unsigned char len = m_length - m_offset + 1U;
++					m_rxTransparentData.addData(&len, 1U);
++					m_rxTransparentData.addData(m_buffer + m_offset - 1U, len);
++				}
++				break;
++
+ 			default:
+ 				LogMessage("Unknown message, type: %02X", m_type);
+ 				CUtils::dump("Buffer dump", m_buffer, m_length);

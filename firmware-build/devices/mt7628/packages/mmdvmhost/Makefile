@@ -25,13 +25,11 @@ define Package/mmdvmhost
 endef
 
 define Package/mmdvmhost/description
-  MMDVMHost is the host program for MMDVM/DVMega multi-mode digital
-  voice modems. It supports D-Star, DMR, P25 Phase 1, NXDN, System
-  Fusion, POCSAG and FM. This package uses the official G4KLX source.
-
-  This build adds OLED (SSD1306/SH1106) and HD44780 (PCF8574 backpack)
-  display support on top of a plain Linux i2c-dev adapter, so both
-  displays can be used on x86 systems without Raspberry Pi hardware.
+MMDVMHost is the host program for MMDVM/DVMega multi-mode digital
+voice modems. It supports D-Star, DMR, P25 Phase 1, NXDN, System
+Fusion, POCSAG and FM. This package uses the unmodified official
+G4KLX source, except for UserDB which is replaced by an mmap based
+implementation to fit the 128MB RAM of MT7628 boards.
 endef
 
 define Package/mmdvmhost/conffiles
@@ -39,28 +37,19 @@ define Package/mmdvmhost/conffiles
 /etc/mmdvm/MMDVM.ini
 endef
 
-DISPLAY_FLAGS:= -DOLED -DHD44780 -DPCF8574_DISPLAY
-DISPLAY_SRC:= ArduiPi_OLED.cpp Adafruit_GFX.cpp bcm2835_shim.cpp wiringpi_shim.cpp OLED.cpp HD44780.cpp
-DISPLAY_OBJ:= ArduiPi_OLED.o Adafruit_GFX.o bcm2835_shim.o wiringpi_shim.o OLED.o HD44780.o
-
+# 替换一份文件 + 打一个补丁：
+#   UserDB.cpp/h —— 上游把整份 CSV 解析进 unordered_map，32 万条约 57MB 堆内存，
+#                   128MB 的 7628 会被拖死，换成 mmap 版本。
+#   Modem.cpp    —— 由 patches/003-dash-channel-0x82.patch 在 Build/Patch 阶段打：
+#                   新增 0x82 仪表盘通道的上行转发分支（case MMDVM_DASH_DATA）。
+#                   STM32 常态把屏幕所有主动上报封成 0x82，上游的 switch 没有这个
+#                   case，会落到 default 打一句 "Unknown message" 后丢弃，
+#                   仪表盘就收不到触摸事件和配置回传。
+#                   下行方向不用改：0x82 & 0xE0 == 0x80，writeTransparentData()
+#                   的 sendFrameType 过滤会原样放过。
 define Build/Prepare
 	$(call Build/Prepare/Default)
-	$(CP) ./src/* $(PKG_BUILD_DIR)/
-endef
-
-define Build/Compile
-	$(foreach f,$(DISPLAY_SRC), \
-		$(TARGET_CXX) $(TARGET_CXXFLAGS) -std=c++11 -O2 -Wall -DHAVE_LOG_H -pthread \
-			$(DISPLAY_FLAGS) -I$(PKG_BUILD_DIR) \
-			-c -o $(PKG_BUILD_DIR)/$(f:.cpp=.o) $(PKG_BUILD_DIR)/$(f) || exit 1; \
-	)
-	$(TARGET_AR) rcs $(PKG_BUILD_DIR)/libdisplays.a $(addprefix $(PKG_BUILD_DIR)/,$(DISPLAY_OBJ))
-	$(MAKE) -C $(PKG_BUILD_DIR) \
-		CXX="$(TARGET_CXX)" \
-		CFLAGS="$(TARGET_CXXFLAGS) -std=c++11 -DHAVE_LOG_H -pthread $(DISPLAY_FLAGS) -I$(PKG_BUILD_DIR)" \
-		LDFLAGS="$(TARGET_LDFLAGS)" \
-		LIBS="-lpthread -lutil -L$(PKG_BUILD_DIR) -ldisplays" \
-		all
+	$(CP) ./src/UserDB.cpp ./src/UserDB.h $(PKG_BUILD_DIR)/
 endef
 
 define Package/mmdvmhost/install
