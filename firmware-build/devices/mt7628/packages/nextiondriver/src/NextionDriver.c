@@ -226,7 +226,12 @@ static void writeDisplayInfoFile(int flash) {
 }
 
 int checkDisplay(char *model) {
-    char buffer[200];
+    /* 缓冲区要能放下「已收字节 + 终止符」。
+       终止符写在 buffer[d]（d 为累计收到的字节数），所以数组长度必须
+       严格大于一次能收的最大字节数。原来写 buffer[200] 而读取上限也是
+       200 字节，d 一旦到 200 就会写 buffer[200]，正好压在栈保护 canary
+       上，函数返回时 __stack_chk_fail 直接 SIGSEGV。 */
+    char buffer[256];
     char* p;
     int i,r,d;
     int flashsize=0;
@@ -249,18 +254,25 @@ int checkDisplay(char *model) {
            screen_read() 永远读到空队列，三次 connect 全部超时，
            日志就会稳定报 "No Nextion display found."。 */
         r = 0;
+        d = 0;  /* 每轮 connect 都从缓冲区起点重收，上一轮的残留字节不再参与拼接 */
         {
-            int w;
+            int w, n;
             for (w = 0; w < 25; w++) {
                 checkListeningSocket();
-                if (d >= 200) d = 0;
-                r = screen_read((unsigned char*)&buffer[d], 200 - d);
-                if (r > 0) break;
-                usleep(20000);
+                if (d > (int)sizeof(buffer) - 2) break;
+                n = screen_read((unsigned char*)&buffer[d], (int)sizeof(buffer) - 1 - d);
+                if (n > 0) {
+                    d += n;
+                    buffer[d]=0;
+                    /* 屏幕回包可能分几片到达，攒到出现 ENDMRKR 才算收完整 */
+                    if (strstr(buffer,ENDMRKR)!=NULL) { r=d; break; }
+                } else {
+                    usleep(20000);
+                }
             }
         }
-        /* 数据写在 buffer[d] 起，终止符必须落在 d+r，不能是 r */
-        if (r>0) { d+=r; buffer[d]=0; }
+        /* 应答已在本轮收完并写好终止符（下标 d 恒在 buffer 内），
+           不能再按 r 二次拼接，否则 d 会重复累加、终止符被顶出数组。 */
         //comok <touch(1)/notouch(0)>,reserved,model,fw ver,mcu,s/n,flash size
         if (r>0) {
             //writelog(LOG_DEBUG,"Received %d bytes",r);
@@ -269,11 +281,15 @@ int checkDisplay(char *model) {
             p=strstr(buffer,"comok");
             r=0;
             if (p!=NULL) {
-                strcpy(DisplayInfo[r],p);
+                /* DisplayInfo 每行只有 30 字节，屏幕回来的整条 comok 可能更长，
+                   按行截断，避免越过数组写到相邻全局变量。 */
+                strncpy(DisplayInfo[r],p,sizeof(DisplayInfo[r])-1);
+                DisplayInfo[r][sizeof(DisplayInfo[r])-1]=0;
                 p = strtok (buffer,",");
                 while (p != NULL) {
-                    if (r<8) r++;
-                    strcpy(DisplayInfo[r],p);
+                    if (r<7) r++; else break;
+                    strncpy(DisplayInfo[r],p,sizeof(DisplayInfo[r])-1);
+                    DisplayInfo[r][sizeof(DisplayInfo[r])-1]=0;
                     //printf ("%d: %s\n",r,p);
                     p = strtok (NULL, ",");
                 }
