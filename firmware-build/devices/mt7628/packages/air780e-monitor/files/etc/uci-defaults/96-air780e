@@ -1,4 +1,10 @@
 #!/bin/sh
-# 启用 4G 模块监视服务
+# 启用 4G 模块监视服务，并为老配置补齐 baud 选项
+# Air780EX 出厂/掉电恢复后默认 115200，脚本也会自动探测，这里写首选值
 [ -x /etc/init.d/air780e-monitor ] && /etc/init.d/air780e-monitor enable
+
+if [ -f /etc/config/air780e ] && ! uci -q get air780e.main.baud >/dev/null 2>&1; then
+	uci -q set air780e.main.baud='115200'
+	uci -q commit air780e
+fi
 exit 0

@@ -146,7 +146,12 @@ void basicFunctions() {
        //CPU frequency
         deviceInfoFile = fopen ("/sys/devices/system/cpu/cpu0/cpufreq/cpuinfo_cur_freq", "r");
         if (deviceInfoFile == NULL) {
-            sprintf(text, "t21.txt=\"?\"");
+            // 本机没有 cpufreq 接口（固定 580MHz），t21 改为显示 CPU 占用率
+            int pct = getCpuUsagePct();
+            if (pct < 0)
+                sprintf(text, "t21.txt=\"?\"");
+            else
+                sprintf(text, "t21.txt=\"%d%%\"", pct);
         } else {
             fscanf (deviceInfoFile, "%lf", &val);
             val /= 1000;

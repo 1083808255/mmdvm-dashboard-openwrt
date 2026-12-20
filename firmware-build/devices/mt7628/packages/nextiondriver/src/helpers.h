@@ -61,6 +61,7 @@ void readVersions(char *filename);
 int getDiskFree(int log);
 int getHWinfo(char* info);
 int getMeminfo(char* info);
+int getCpuUsagePct(void);
 int openTalkingSocket(void);
 int openListeningSocket(void);
 int sendTransparentData(int display, char* msg);

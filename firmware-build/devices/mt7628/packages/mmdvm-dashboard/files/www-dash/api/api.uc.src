@@ -46,6 +46,9 @@ const LIVE_CACHE   = "/tmp/dashboard_live.cache";
 /* 呼号/地址后台补查任务：实时帧只读持久缓存，未查到过的 ID/呼号写进这里交给后台进程；
    只保留最新一份，新通话到来时旧任务作废（相当于「放弃旧的、改查下一个」）。 */
 const CNJOB        = "/tmp/dashboard_cnjob.json";
+/* 后台补查一轮最多查几个键（ID 与呼号合计）：只查最近没查到的 3 个，更早的直接放弃。
+   实测每多带一个呼号就多扫一次库；限成 3 个后单轮最慢 0.4 秒，不再占满单核。 */
+const CNJOB_MAX    = 3;
 const PING_CACHE   = "/tmp/dashboard_ping.json";
 const CPU_CACHE    = "/tmp/dashboard_cpu.json";
 const PHYS_CACHE   = "/tmp/dashboard_physmem.cache";
@@ -378,6 +381,34 @@ const LOOKUP_VER = "v2";
    地址是稳定事实，重复查只会命中；但早期二分收尾 bug 会把「库里有地址」
    记成空，这条兜底让这类条目在一天内自动修正，不必等库文件更新。 */
 const LOOKUP_RETRY = 86400;
+/* 同一 ID/呼号查满 2 次仍无结果就永久放弃（记 n 计数）。
+   库里确实不存在的 ID 会被每次刷新反复二分，单核上是纯浪费；
+   界面此时直接显示 ID，不再等呼号。 */
+const LOOKUP_MAX_TRY = 2;
+/* 反查缓存条目是否还需要再查一次：
+   - 完全没查到（呼号/ID/地址都空）时最多重试 LOOKUP_MAX_TRY 次，查满就永久放弃，
+     界面直接显示 ID，不再让同一个号反复扫库；
+   - 查到呼号但缺地址的，隔 LOOKUP_RETRY 再补一次（地址缺失不影响显示）；
+   - 已经查到内容的一律视为命中，不再扫库。 */
+function lookNeed(e, now0) {
+	if (e == null) return true;
+	let has = length(e.call ?? "") || length(e.id ?? "") || length(e.addr ?? "");
+	/* 旧版本写下的「空结果」条目没有 n 字段。若按 0 次处理，它会被当成从未查过，
+	   每一帧都重新登记，后台就反复扫 1MB 中文库（实测 178 条这样的条目足以把单核占满）。
+	   这里视为已查过 1 次：还剩一次重试机会，之后按上限放弃。 */
+	let n = (e.n == null) ? (has ? 0 : 1) : (+(e.n) || 0);
+	if (n >= LOOKUP_MAX_TRY) return false;
+	if (!has) return true;
+	return length(e.addr ?? "") ? false : (now0 - (e.t ?? 0) > LOOKUP_RETRY);
+}
+/* 写缓存时更新失败次数：查到内容就清零，什么都没查到就 +1（到上限后不再重试） */
+function lookTryN(prev, has) {
+	if (has) return 0;
+	let n = (+((prev ?? {}).n) || 0);
+	/* 旧条目没有 n 字段：视为已查过 1 次，本次失败即达上限，不会无限重试 */
+	if (prev != null && prev.n == null) n = 1;
+	return n + 1;
+}
 function lookupSig() {
 	return LOOKUP_VER + "|" + fileSig(INI_DIR + "DMRIds.dat") + "|" + fileSig(CN_CSV) + "|" +
 	       fileSig(ID_CACHE);
@@ -876,6 +907,53 @@ function qsoCached() {
 function emptyQso() {
 	return { recs: [], pend: {}, rt: {}, seen: {}, cal: { errs: 0, total: 0, frames: 0, jumps: 0, jsum: 0, ts: "" } };
 }
+/* 解析结果里“已结束通话”数组的保留策略。
+   这些记录有两个用途：给实时帧判断某时隙刚结束（只用到最后几条）、
+   给 GPS 行回挂坐标（结束时刻前后几秒内的记录），历史部分早已并入通联库。
+   原来固定保留 300 条，56KB 的缓存每秒都要反序列化+序列化一次，是实时接口的主要开销。
+   裁剪必须发生在「入库之后」：日志长时间没人轮询时会一次解析出很多条新记录，
+   先按条数裁掉会把这些还没入库的记录永久丢掉（漏显）。
+   因此解析阶段只做 300 条硬上限，真正的窗口裁剪由 qsoTrimIngested() 在入库后执行。 */
+const QSO_KEEP_SEC = 900;
+const QSO_KEEP_MIN = 40;
+const QSO_KEEP_MAX = 300;
+function qsoTrimHard(recs) {
+	if (length(recs) <= QSO_KEEP_MAX) return recs;
+	let cut = [];
+	for (let i = length(recs) - QSO_KEEP_MAX; i < length(recs); i++) push(cut, recs[i]);
+	return cut;
+}
+/* 入库完成后按时间窗口裁剪：保留最近 15 分钟，且不少于最近 80 条。
+   返回裁剪后的数组；没有需要裁的返回原数组（调用方据此决定是否回写缓存）。 */
+function qsoTrimIngested(recs) {
+	let n = length(recs);
+	if (n <= QSO_KEEP_MIN) return recs;
+	let now = time(), keep = QSO_KEEP_MIN;
+	for (let i = n - 1; i >= 0; i--) {
+		let r = recs[i];
+		if (r == null || type(r) != "object") break;
+		let ts = epochOf(r.ts);
+		/* 用结束时刻判断：长通话的开始时间可能远早于窗口起点，不能据此丢弃 */
+		if (!ts || now - (ts + (+r.dur || 0)) > QSO_KEEP_SEC) break;
+		keep = n - i;
+	}
+	if (keep >= n) return recs;
+	let cut = [];
+	for (let i = n - keep; i < n; i++) push(cut, recs[i]);
+	return cut;
+}
+/* 把裁剪后的记录写回解析缓存（只改 recs 字段，保留偏移与解析态）。
+   调用方必须已经把这些记录并入通联库，否则会丢记录。 */
+function qsoStoreRecs(recs) {
+	let d = FS.readfile(QSO_CACHE);
+	if (d == null || substr(trim(d), 0, 1) != "{") return;
+	let c = null;
+	try { c = json(d); } catch (e) { return; }
+	if (type(c) != "object" || c == null || type(c.recs) != "array") return;
+	if (length(c.recs) == length(recs)) return;
+	c.recs = recs;
+	try { writeCache(QSO_CACHE, c); } catch (e2) {}
+}
 function parseQso(logfile) {
 	let file = logfile ?? logFileFor("MMDVM");
 	let recs = [], pend = {}, rt = {};
@@ -1285,12 +1363,7 @@ function parseQso(logfile) {
 			}
 		}
 	}
-	/* 历史记录只保留最近 300 条，防止缓存无限增长 */
-	if (length(recs) > 300) {
-		let cut = [];
-		for (let i = length(recs) - 300; i < length(recs); i++) push(cut, recs[i]);
-		recs = cut;
-	}
+	recs = qsoTrimHard(recs);
 	let snap = { sig: sig, file: file, off: base + consumed, recs: recs, pend: pend, rt: rt, seen: seen, cal: cal, calp: calp, gpsSlot: gpsSlot, gpsHdr: gpsHdr, gpsHex: gpsHex, gpsDirNow: gpsDirNow, hexOwn: hexOwn, hdrTs: hdrTs, hdrDir: hdrDir, aliasCall: aliasCall, aliasTs: aliasTs, pendGps: pendGps };
 	if (length(sig)) writeCache(QSO_CACHE, snap);
 	/* overlay 镜像只存偏移与解析态，不存记录正文（记录已并入通联库），体积几 KB */
@@ -1377,23 +1450,34 @@ function tabScanCallsH(f, size, want) {
 	while (more && left > 0) {
 		let buf = f.read(65536);
 		let eof = (buf == null || !length(buf));
-		let arr = split(carry + ((eof) ? "" : buf), "\n"), n = length(arr);
+		let data = carry + ((eof) ? "" : buf);
 		carry = "";
 		/* 末尾可能被 64KB 边界截断，留到下一轮拼接 */
-		if (!eof && n && length(arr[n - 1])) { carry = arr[n - 1]; n--; }
-		for (let i = 0; i < n; i++) {
-			let line = trim(arr[i]);
-			if (!length(line)) continue;
-			let c = index(line, "\t");
-			if (c < 0) c = index(line, ",");
-			if (c <= 0) c = index(line, " ");
-			if (c <= 0) continue;
-			let cs = trim(substr(line, c + 1));
-			/* 7 列库的呼号后面还跟着姓名等字段，只取到下一个分隔符为止 */
-			let e2 = index(cs, "\t");
-			if (e2 < 0) e2 = index(cs, ",");
-			if (e2 >= 0) cs = trim(substr(cs, 0, e2));
-			if (want[cs] != null) { res[cs] = trim(substr(line, 0, c)); delete want[cs]; left--; }
+		if (!eof) {
+			let ln = split(data, "\n");
+			carry = ln[length(ln) - 1];
+			if (length(carry)) data = substr(data, 0, length(data) - length(carry));
+		}
+		/* 先在整块里找有没有要查的呼号，没命中就跳过逐行解析。
+		   这个 3MB 库逐行解析整扫要 70 秒（实测），整块 index 快一个数量级。 */
+		let cand = false;
+		for (let k in want) { if (index(data, k) >= 0) { cand = true; break; } }
+		if (cand) {
+			let arr = split(data, "\n"), n = length(arr);
+			for (let i = 0; i < n; i++) {
+				let line = trim(arr[i]);
+				if (!length(line)) continue;
+				let c = index(line, "\t");
+				if (c < 0) c = index(line, ",");
+				if (c <= 0) c = index(line, " ");
+				if (c <= 0) continue;
+				let cs = trim(substr(line, c + 1));
+				/* 7 列库的呼号后面还跟着姓名等字段，只取到下一个分隔符为止 */
+				let e2 = index(cs, "\t");
+				if (e2 < 0) e2 = index(cs, ",");
+				if (e2 >= 0) cs = trim(substr(cs, 0, e2));
+				if (want[cs] != null) { res[cs] = trim(substr(line, 0, c)); delete want[cs]; left--; }
+			}
 		}
 		if (eof) more = false;
 	}
@@ -1551,12 +1635,14 @@ function sortedByIdH(f, size, target) {
 /* ID→呼号：只读每日同步的 ids-world.csv，运行时不再联网查询；
    文件里没有的直接放弃，界面只显示 ID */
 function resolveCalls(idlist) {
-	let res = {}, c = lookupLoad(), miss = [];
+	let res = {}, c = lookupLoad(), miss = [], now0 = time();
 	if (!length(idlist)) return res;
 	for (let id in idlist) {
 		let e = c.m["R|" + id];
-		if (e != null) { if (length(e.call ?? "")) res[id] = e.call; }
-		else push(miss, id);
+		if (e != null && length(e.call ?? "")) { res[id] = e.call; continue; }
+		/* 查满 LOOKUP_MAX_TRY 次仍无结果：永久放弃，不再二分全球库。
+		   库里没有的 ID（未注册/临时号）会被反复扫，是 CPU 的一大来源。 */
+		if (lookNeed(e, now0)) push(miss, id);
 	}
 	if (!length(miss)) return res;
 	/* 全球库与镜像自带的 DMRIds.dat 优先（同样按 ID 升序，可二分）。
@@ -1580,11 +1666,46 @@ function resolveCalls(idlist) {
 	for (let db in dbs) db.f.close();
 	let now = time();
 	for (let id in miss) {
-		c.m["R|" + id] = { t: now, call: res[id] ?? "" };
-		/* 顺带记下反查关系，idFor() 后续查「呼号→ID」时可直接命中，不必再扫全球库 */
-		if (length(res[id] ?? "")) c.m["C|" + res[id]] = { t: now, id: id };
+		if (length(res[id] ?? "")) {
+			c.m["R|" + id] = { t: now, call: res[id] };
+			/* 顺带记下反查关系，idFor() 后续查「呼号→ID」时可直接命中，不必再扫全球库 */
+			c.m["C|" + res[id]] = { t: now, id: id };
+			continue;
+		}
+		c.m["R|" + id] = { t: now, call: "", n: lookTryN(c.m["R|" + id], false) };
 	}
 	lookupSave(c);
+	return res;
+}
+/* 只读反查缓存的 ID→呼号：先看 cmdLive 解析过的 R|，再看后台补查写下的两个库的 I|。
+   全部未命中就留空 —— 界面直接显示 ID，呼号交给后台慢慢补，绝不在展示路径上扫库。
+   展示列表一屏几十条，若在这里走 resolveCalls() 逐条二分 16.9MB 全球库，
+   单核上要多花几百毫秒，还要重写一份 77KB 的反查缓存，每次刷新整页发木。 */
+function id2callCached(idlist) {
+	let res = {}, c = lookupLoad();
+	if (!length(idlist)) return res;
+	for (let id in idlist) {
+		let e = c.m["R|" + id];
+		if (e != null && length(e.call ?? "")) { res[id] = e.call; continue; }
+		e = c.m["I|" + CN_CSV + "|" + id];
+		if (e != null && length(e.call ?? "")) { res[id] = e.call; continue; }
+		e = c.m["I|" + ID_CACHE + "|" + id];
+		if (e != null && length(e.call ?? "")) res[id] = e.call;
+	}
+	return res;
+}
+/* 只读反查缓存的 呼号→ID（idFor() 的免扫库版本）：列表展示用，未命中留空交给后台补查 */
+function idForCached(calls) {
+	let res = {}, c = lookupLoad();
+	if (!length(calls)) return res;
+	for (let cs in calls) {
+		let e = c.m["C|" + cs];
+		if (e != null && length(e.id ?? "")) { res[cs] = e.id; continue; }
+		e = c.m["C|" + CN_CSV + "|" + cs];
+		if (e != null && length(e.id ?? "")) { res[cs] = e.id; continue; }
+		e = c.m["C|" + ID_CACHE + "|" + cs];
+		if (e != null && length(e.id ?? "")) res[cs] = e.id;
+	}
 	return res;
 }
 
@@ -1627,6 +1748,46 @@ function csvScanH(f, size, want, col) {
 		if (eof) more = false;
 	}
 	return null;
+}
+/* 一次扫完整份 CSV，把一批呼号（第 2 列）全部命中，返回 { 呼号: 整行 }。
+   逐个调 csvScanH 是「每个呼号整库扫一遍」：后台补查一轮带 5 个呼号就要扫 5 次
+   1MB 中文库，单核实测 9 秒，这才是 CPU 峰值的真正来源。
+   合并成一次顺序扫描后，无论多少呼号都只读一遍文件。 */
+function csvScanCallsH(f, size, wants) {
+	let out = {}, left = 0, set = {};
+	for (let w in wants) { if (length(w) && set[w] == null) { set[w] = 1; left++; } }
+	if (!left) return out;
+	f.seek(0);
+	let carry = "", more = true;
+	while (more && left > 0) {
+		let buf = f.read(65536);
+		let eof = (buf == null || !length(buf));
+		let data = carry + ((eof) ? "" : buf);
+		carry = "";
+		/* 末尾可能被 64KB 边界截断，留到下一轮拼接 */
+		if (!eof) {
+			let ln = split(data, "\n");
+			carry = ln[length(ln) - 1];
+			if (length(carry)) data = substr(data, 0, length(data) - length(carry));
+		}
+		/* 先在整块里找有没有要查的呼号：没命中就不必逐行切分解析。
+		   逐行解析是单核上最贵的一步（一个 3MB 库整扫要 70 秒），
+		   而 index(整块) 命中才需要走到下面。 */
+		let cand = false;
+		for (let k in set) { if (set[k] == 1 && index(data, k) >= 0) { cand = true; break; } }
+		if (cand) {
+			let arr = split(data, "\n"), n = length(arr);
+			for (let i = 0; i < n; i++) {
+				let c1 = index(arr[i], ",");
+				if (c1 < 0) continue;
+				let rest = substr(arr[i], c1 + 1), c2 = index(rest, ",");
+				let cs = (c2 < 0) ? rest : substr(rest, 0, c2);
+				if (set[cs] == 1) { set[cs] = 2; out[cs] = arr[i]; left--; }
+			}
+		}
+		if (eof) more = false;
+	}
+	return out;
 }
 /* 校验首列是否数值升序（跳过表头与空行）。乱序返回 0，
    调用方退回线性查找，避免二分给出错误结果。
@@ -1686,13 +1847,30 @@ function csvSortedH(f, size) {
 	}
 	return 1;
 }
-/* 请求内复用有序性结论：后台补查一轮最多 8 次查询，不必每次都扫一遍 1MB */
+/* 请求内 + 跨进程复用有序性结论。
+   整库扫 1MB 中文库校验有序性要 2.8 秒，而后台 cnjob 每次都是新进程，
+   只做请求内复用等于每轮都重扫一遍——这是 CPU 峰值的最大单项。
+   按「文件大小 + mtime」签名落盘，库更新后签名变化才会重新校验。
+   缓存文件按路径分条存：中文库与世界库共用一份文件，只存一条会互相覆盖，
+   结果每轮都要把 1MB 中文库重扫一遍。 */
 let CSV_SORT = null;
+const CSV_SORT_CACHE = "/tmp/dashboard_csvsort.json";
 function csvSortedCached(f, path, st) {
-	let sig = path + "|" + (st.size ?? 0) + "|" + (st.mtime ?? 0);
-	if (CSV_SORT != null && CSV_SORT.sig == sig) return CSV_SORT.v;
+	let sig = (st.size ?? 0) + "|" + (st.mtime ?? 0);
+	if (CSV_SORT != null && (CSV_SORT.path ?? "") == path && (CSV_SORT.sig ?? "") == sig)
+		return CSV_SORT.v;
+	let all = null;
+	try { all = json(FS.readfile(CSV_SORT_CACHE) ?? ""); } catch (e) { all = null; }
+	if (type(all) != "object" || all == null) all = {};
+	let e = all[path];
+	if (type(e) == "object" && e != null && (e.sig ?? "") == sig && (e.v == 0 || e.v == 1)) {
+		CSV_SORT = { path: path, sig: sig, v: e.v };
+		return e.v;
+	}
 	let v = csvSortedH(f, +st.size);
-	CSV_SORT = { sig: sig, v: v };
+	CSV_SORT = { path: path, sig: sig, v: v };
+	all[path] = { sig: sig, v: v };
+	try { writeCache(CSV_SORT_CACHE, all); } catch (e2) {}
 	return v;
 }
 /* 在按 ID 升序的 CSV 里二分定位，返回整行；找不到返回 null。
@@ -1742,6 +1920,26 @@ function csvByIdH(f, size, want) {
 	}
 	return hit;
 }
+/* 呼号查按 ID 升序的库：库的呼号列无序，整库扫 1MB 要 2.8 秒。
+   先借 dashboard_ids_by_call 索引二分把呼号换成 ID（约 10ms），再按 ID 二分取行（约 10ms）。
+   索引里没有该呼号、或取到的行呼号对不上时返回 null，由调用方退回整库扫描。 */
+function csvCallByIdxH(f, size, call) {
+	let bst = FS.stat(ID_BYCALL);
+	if (bst == null || !((+bst.size) > 0)) return null;
+	let bh = FS.open(ID_BYCALL, "r");
+	if (bh == null) return null;
+	let line = sortedByCallH(bh, +bst.size, call);
+	bh.close();
+	if (line == null) return null;
+	let tab = index(line, "\t"), id = (tab >= 0) ? +(substr(line, tab + 1)) : 0;
+	if (!(id > 0)) return null;
+	let row = csvByIdH(f, size, id);
+	if (row == null) return null;
+	let c1 = index(row, ",");
+	if (c1 < 0) return null;
+	let rest = substr(row, c1 + 1), c2 = index(rest, ",");
+	return (((c2 < 0) ? rest : substr(rest, 0, c2)) == call) ? row : null;
+}
 /* 按列下标取一行里的呼号与地址，列号 1 起 */
 function csvRow(line, stateCol, cityCol, remarkCol) {
 	let p = split(line, ","), n = length(p);
@@ -1761,8 +1959,8 @@ function csvLookup(csvPath, idlist, clist, stateCol, cityCol, remarkCol) {
 		if (e != null) {
 			if (length(e.call ?? "")) { out.call[id] = e.call; out.call2id[e.call] = id; }
 			if (length(e.addr ?? "")) out.addrId[id] = e.addr;
-			/* 有呼号却没地址：可能是旧版二分收尾 bug 记下的空结果，过期后重查 */
-			if (!length(e.addr ?? "") && now0 - (e.t ?? 0) > LOOKUP_RETRY) push(mid, id);
+			/* 查满 LOOKUP_MAX_TRY 次仍无结果的 ID 永久放弃，不再重复扫库 */
+			if (lookNeed(e, now0)) push(mid, id);
 		} else push(mid, id);
 	}
 	for (let call in clist) {
@@ -1770,7 +1968,7 @@ function csvLookup(csvPath, idlist, clist, stateCol, cityCol, remarkCol) {
 		if (e != null) {
 			if (length(e.id ?? "")) { out.call2id[call] = e.id; out.call[e.id] = call; }
 			if (length(e.addr ?? "")) out.addrCall[call] = e.addr;
-			if (!length(e.addr ?? "") && now0 - (e.t ?? 0) > LOOKUP_RETRY) push(mc, call);
+			if (lookNeed(e, now0)) push(mc, call);
 		} else push(mc, call);
 	}
 	if (!length(mid) && !length(mc)) return out;
@@ -1789,8 +1987,19 @@ function csvLookup(csvPath, idlist, clist, stateCol, cityCol, remarkCol) {
 		if (length(v.call)) out.call2id[v.call] = id;
 		idInfo[id] = { call: v.call, addr: v.addr };
 	}
+	/* 逐个先用索引二分（约 10ms/个）；索引里没有的才攒起来整库扫一次。
+	   库未按 ID 排序时 csvByIdH 不可用，直接退回整库扫。 */
+	let hitCalls = {}, noIdx = {};
 	for (let call in mc) {
-		line = csvScanH(fh, size, call, 2);
+		let row = (sorted) ? csvCallByIdxH(fh, size, call) : null;
+		if (row != null) hitCalls[call] = row; else noIdx[call] = 1;
+	}
+	if (length(noIdx)) {
+		let scanned = csvScanCallsH(fh, size, noIdx);
+		for (let call in scanned) hitCalls[call] = scanned[call];
+	}
+	for (let call in mc) {
+		line = hitCalls[call] ?? null;
 		if (line == null) { callInfo[call] = { id: "", addr: "" }; continue; }
 		v = csvRow(line, stateCol, cityCol, remarkCol);
 		out.call2id[call] = v.id;
@@ -1802,11 +2011,15 @@ function csvLookup(csvPath, idlist, clist, stateCol, cityCol, remarkCol) {
 	let now = time();
 	for (let id in mid) {
 		let w = idInfo[id] ?? { call: "", addr: "" };
-		c.m["I|" + csvPath + "|" + id] = { t: now, call: w.call, addr: w.addr };
+		let has = length(w.call) || length(w.addr);
+		c.m["I|" + csvPath + "|" + id] = { t: now, call: w.call, addr: w.addr,
+			n: lookTryN(c.m["I|" + csvPath + "|" + id], has) };
 	}
 	for (let call in mc) {
 		let w = callInfo[call] ?? { id: "", addr: "" };
-		c.m["C|" + csvPath + "|" + call] = { t: now, id: w.id, addr: w.addr };
+		let has = length(w.id) || length(w.addr);
+		c.m["C|" + csvPath + "|" + call] = { t: now, id: w.id, addr: w.addr,
+			n: lookTryN(c.m["C|" + csvPath + "|" + call], has) };
 	}
 	lookupSave(c);
 	return out;
@@ -1827,12 +2040,16 @@ function worldLookupCached(idlist) {
 	let out = { call: {}, addrId: {}, addrCall: {}, call2id: {} };
 	let missIds = [];
 	if (!length(idlist)) return { out: out, missIds: missIds };
-	let c = lookupLoad(), e;
+	let c = lookupLoad(), e, now0 = time();
 	for (let id in idlist) {
 		e = c.m["I|" + ID_CACHE + "|" + id];
-		if (e == null) { push(missIds, id); continue; }
-		if (length(e.call ?? "")) { out.call[id] = e.call; out.call2id[e.call] = id; }
-		if (length(e.addr ?? "")) out.addrId[id] = e.addr;
+		if (e != null) {
+			if (length(e.call ?? "")) { out.call[id] = e.call; out.call2id[e.call] = id; }
+			if (length(e.addr ?? "")) out.addrId[id] = e.addr;
+		}
+		/* 查满 LOOKUP_MAX_TRY 次仍无结果的 ID 不再登记补查，避免后台反复扫库；
+		   只查过一次（n=1）的仍要再登记，保证「最多查两次」的第二次真的发生 */
+		if (lookNeed(e, now0)) push(missIds, id);
 	}
 	return { out: out, missIds: missIds };
 }
@@ -1843,18 +2060,22 @@ function cnLookupCached(idlist, clist) {
 	let out = { call: {}, addrId: {}, addrCall: {}, call2id: {} };
 	let missIds = [], missCalls = [];
 	if (!length(idlist) && !length(clist)) return { out: out, missIds: missIds, missCalls: missCalls };
-	let c = lookupLoad(), e;
+	let c = lookupLoad(), e, now0 = time();
 	for (let id in idlist) {
 		e = c.m["I|" + CN_CSV + "|" + id];
-		if (e == null) { push(missIds, id); continue; }
-		if (length(e.call ?? "")) { out.call[id] = e.call; out.call2id[e.call] = id; }
-		if (length(e.addr ?? "")) out.addrId[id] = e.addr;
+		if (e != null) {
+			if (length(e.call ?? "")) { out.call[id] = e.call; out.call2id[e.call] = id; }
+			if (length(e.addr ?? "")) out.addrId[id] = e.addr;
+		}
+		if (lookNeed(e, now0)) push(missIds, id);
 	}
 	for (let call in clist) {
 		e = c.m["C|" + CN_CSV + "|" + call];
-		if (e == null) { push(missCalls, call); continue; }
-		if (length(e.id ?? "")) { out.call2id[call] = e.id; out.call[e.id] = call; }
-		if (length(e.addr ?? "")) out.addrCall[call] = e.addr;
+		if (e != null) {
+			if (length(e.id ?? "")) { out.call2id[call] = e.id; out.call[e.id] = call; }
+			if (length(e.addr ?? "")) out.addrCall[call] = e.addr;
+		}
+		if (lookNeed(e, now0)) push(missCalls, call);
 	}
 	return { out: out, missIds: missIds, missCalls: missCalls };
 }
@@ -1866,8 +2087,47 @@ function cnLookupCached(idlist, clist) {
 function cnJobKick(ids, calls) {
 	if (!length(ids) && !length(calls)) return;
 	let o = { ids: [], calls: [] };
-	for (let x in ids) if (length(x)) push(o.ids, x);
-	for (let x in calls) if (length(x)) push(o.calls, x);
+	let overIds = [], overCalls = [];
+	/* 单轮最多只查 3 个键（ID 与呼号合计）。每轮扫库的键越多，后台占 CPU 越久；
+	   待查清单按「最近的通联在前」传入，取前 3 个即可。 */
+	for (let x in ids) {
+		if (!length(x)) continue;
+		if (length(o.ids) + length(o.calls) >= CNJOB_MAX) { push(overIds, x); continue; }
+		push(o.ids, x);
+	}
+	for (let x in calls) {
+		if (!length(x)) continue;
+		if (length(o.ids) + length(o.calls) >= CNJOB_MAX) { push(overCalls, x); continue; }
+		push(o.calls, x);
+	}
+	/* 超出这 3 个的项直接放弃：在反查缓存里把失败次数记到上限，
+	   lookNeed() 之后就不再登记它们，不会每帧重新挤进待查清单。
+	   必须连「缓存里还没有条目」的也一起写：这类项每帧都会被判定为「待查」，
+	   不写就永远占着名额轮转，实测 30 轮里反复拉起 10 次后台、白烧 4.6 秒 CPU。
+	   放弃的条目只记 n 不记结果，界面照旧显示 ID（缺呼号可接受）。 */
+	if (length(overIds) || length(overCalls)) {
+		let lc = lookupLoad(), n0 = time(), ch = false;
+		let giveUp = (key) => {
+			let e = lc.m[key];
+			if (e != null) {
+				if (length(e.call ?? "") || length(e.id ?? "") || length(e.addr ?? "")) return;
+				if ((+(e.n) || 0) >= LOOKUP_MAX_TRY) return;
+			}
+			lc.m[key] = { t: n0, n: LOOKUP_MAX_TRY };
+			ch = true;
+		};
+		for (let x in overIds) {
+			giveUp("R|" + x);
+			giveUp("I|" + CN_CSV + "|" + x);
+			giveUp("I|" + ID_CACHE + "|" + x);
+		}
+		for (let x in overCalls) {
+			giveUp("C|" + x);
+			giveUp("C|" + CN_CSV + "|" + x);
+			giveUp("C|" + ID_CACHE + "|" + x);
+		}
+		if (ch) lookupSave(lc);
+	}
 	let lk = "/tmp/dashboard_cnjob.lockd";
 	/* 与待办清单完全相同、且后台仍在跑：不必重复登记。
 	   通话中日志每秒都有新行，实时帧会反复走到这里；若每次都覆盖清单，
@@ -1882,6 +2142,12 @@ function cnJobKick(ids, calls) {
 	if (type(old) == "object" && old != null && FS.stat(lk) != null &&
 	    sameList(type(old.ids) == "array" ? old.ids : [], o.ids) &&
 	    sameList(type(old.calls) == "array" ? old.calls : [], o.calls)) return;
+	/* 限频：后台一轮扫库要几百毫秒，若每次实时帧都重新拉起，单核会被反复占满。
+	   同一份清单在锁目录存在期间本就不会重拉，这里再兜一层时间闸，
+	   保证两次拉起之间至少间隔 2 秒，让实时帧始终有 CPU 可用。 */
+	let stamp = "/tmp/dashboard_cnjob.stamp";
+	let st0 = FS.stat(stamp);
+	if (st0 != null && time() - (st0.mtime ?? 0) < 2) return;
 	/* 直接覆盖：下一次通话的清单取代上一次。旧清单若还没查完，后台会放弃它改查新的，
 	   不会让过期的呼号一直占着队列。 */
 	try { writeCache(CNJOB, o); } catch (e) { return; }
@@ -1902,6 +2168,7 @@ function cnJobKick(ids, calls) {
 	   重定向必须加在整个后台命令上：只写在括号内部时，后台子 shell 仍持有 popen 的
 	   管道写端，sh() 的 read("all") 会一直等到补查结束（实测阻塞 3 秒），
 	   新呼号出现的那一帧实时接口就卡住了。整条命令重定向后管道立即 EOF。 */
+	try { writeCache(stamp, { t: time() }); } catch (e) {}
 	sh("(REMOTE_ADDR= SCRIPT_NAME=/api/cnjob QUERY_STRING= nice -n 19 ucode /www-dash/api/api.uc >/dev/null 2>&1; rm -rf " + sq(lk) + ") </dev/null >/dev/null 2>&1 &");
 }
 /* 后台任务：按清单扫中文库，结果写进持久反查缓存，下一帧实时接口即可命中。
@@ -1921,6 +2188,28 @@ function cmdCnJob() {
 		/* 境外 ID 的城市/国家来自 ids-world.csv，与中文库同一份缓存结构，
 		   这里一并补查；中文 ID 在世界库里也有记录，多查一次只是命中缓存。 */
 		if (length(ids)) worldLookup(ids);
+		/* 展示路径不再同步反查「呼号→ID」，改由这里补：查到的 ID 写进反查缓存，
+		   下一次刷新时 idForCached() 直接命中，列表就能补上 ID 与地址。
+		   未查到的呼号由 idFor() 自己记住空结果，不会反复整库扫描。 */
+		if (length(calls)) {
+			let got = idFor(calls), lc = lookupLoad(), now = time(), ch = false;
+			for (let cs in calls) {
+				let id = got[cs] ?? "";
+				let prev = lc.m["C|" + cs];
+				if (length(id)) {
+					lc.m["C|" + cs] = { t: now, id: id, n: 0 };
+					ch = true;
+				} else if (prev == null || !length(prev.id ?? "")) {
+					/* 未查到的呼号也要记失败次数，查满 2 次后不再登记（与 ID 一致） */
+					let n = lookTryN(prev, false);
+					if (prev == null || (+(prev.n) || 0) != n) {
+						lc.m["C|" + cs] = { t: now, id: "", n: n };
+						ch = true;
+					}
+				}
+			}
+			if (ch) lookupSave(lc);
+		}
 		n++;
 	}
 }
@@ -2506,7 +2795,8 @@ function cmdSystem() {
 	let up = int(trim(split(FS.readfile("/proc/uptime") ?? "0", " ")[0]));
 	let df = words(sh("df -k / | tail -1"));
 	let dTotalKb = +df[1] || 0, dUsedKb = +df[2] || 0, dAvailKb = +df[3] || 0;
-	/* CPU 使用率：取 /proc/stat 两次采样的差值，避免单核机器用负载均值长期顶到 100% */
+	/* CPU 使用率：取 /proc/stat 两次采样的差值，再做指数平滑（约 30 秒平均），
+	   避免单核机器某 3 秒里后台任务扎堆就顶到 100% */
 	let st = words(split(FS.readfile("/proc/stat") ?? "", "\n")[0] ?? "");
 	let cTotal = 0, cIdle = 0;
 	for (let i = 1; i < length(st); i++) {
@@ -2516,14 +2806,19 @@ function cmdSystem() {
 	}
 	let prev = null;
 	try { prev = json(FS.readfile(CPU_CACHE) ?? ""); } catch (e) { prev = null; }
+	let hasPrev = (type(prev) == "object" && prev != null);
 	let now = time();
-	let prevT = (type(prev) == "object" && prev != null) ? int(prev.t ?? 0) : 0;
+	let prevT = hasPrev ? int(prev.t ?? 0) : 0;
 	let cpuPct = -1;
 	/* 采样窗口至少 3 秒：系统页每 3 秒刷新；窗口太短会被 jiffy 量化放大成 0% 或 100% */
-	if (type(prev) == "object" && prev != null && prev.total > 0 && cTotal > prev.total && now - prevT >= 3) {
+	if (hasPrev && prev.total > 0 && cTotal > prev.total && now - prevT >= 3) {
 		let dt = cTotal - prev.total, di = cIdle - (prev.idle ?? 0);
-		cpuPct = (dt > 0) ? rnd((dt - di) * 100 / dt) : 0;
-	} else if (type(prev) == "object" && prev != null && prev.pct != null && now - prevT < 30) {
+		let inst = (dt > 0) ? (dt - di) * 100 / dt : 0;
+		if (inst < 0) inst = 0;
+		if (inst > 100) inst = 100;
+		/* 指数平滑 α=0.3：每 3 秒一次采样，权重衰减到 10% 约需 20 秒，等效约 30 秒平均 */
+		cpuPct = rnd((prev.pct != null) ? inst * 0.3 + prev.pct * 0.7 : inst);
+	} else if (hasPrev && prev.pct != null && now - prevT < 30) {
 		/* 窗口未满时沿用上次的平滑值 */
 		cpuPct = prev.pct;
 	}
@@ -2861,7 +3156,9 @@ function lhBuildBody(st, file, c2id) {
 	let miss = [];
 	for (let c in calls) if (ids[c] == null) push(miss, c);
 	if (length(miss)) {
-		let extra = idFor(miss);
+		/* 只读反查缓存，未命中留空交给后台补查：这里若同步查 4.6MB 呼号索引，
+		   一屏几十条会把单核占满一秒以上，前端就会看到「很久不更新」。 */
+		let extra = idForCached(miss);
 		for (let c in extra) ids[c] = extra[c];
 	}
 	let idsCn = [], otherIds = [], seenId2 = {};
@@ -2871,7 +3168,7 @@ function lhBuildBody(st, file, c2id) {
 		if (isCnId(x)) push(idsCn, x);
 		else push(otherIds, x);
 	}
-	let id2call = resolveCalls(otherIds);
+	let id2call = id2callCached(otherIds);
 	/* 日志里的通联大多是「呼号形式」的记录，ID 是上面 idFor() 反查出来的（存在 ids 里），
 	   原先只把「ID 形式记录」的 ID 送去查地址库，这类记录在 ids-cn.csv / ids-world.csv
 	   里都查不到地址，addr 恒为空。这里把 ids 里的 ID 并进两组查询清单——
@@ -2902,6 +3199,9 @@ function lhBuildBody(st, file, c2id) {
 		}
 	}
 	if (length(missAll) || length(cnr.missCalls)) cnJobKick(missAll, cnr.missCalls);
+	/* 中文库的「ID→呼号」也要并进来：ID 形式记录只认 ctx.id2call，
+	   漏并这一路会让中国 ID 的通联行一直显示空呼号。 */
+	for (let k in cn.call) id2call[k] = cn.call[k];
 	for (let k in wl.call) id2call[k] = wl.call[k];
 	let addrMap = {};
 	for (let k in cn.addrId) addrMap[k] = cn.addrId[k];
@@ -2932,17 +3232,91 @@ function lhPatchCalls(rows) {
 	for (let r in rows) {
 		if (r == null || type(r) != "object") continue;
 		let id = trim(r.id ?? "");
+		let call = trim(r.callsign ?? "");
+		/* 呼号形式的记录入库时可能还没反查到 ID（展示路径不再扫库），
+		   后台补查写下的「呼号→ID」同样要回填，否则这类行永远没有地址/国旗 */
+		if (!length(id) && length(call)) {
+			/* 依次看三份缓存，取第一个有 ID 的条目：不能只看第一个非空项——
+			   中文库对境外呼号会留下空条目（id:"", n:1），把它当成最终结果
+			   会让后面实际命中的 C| 条目永远用不上 */
+			let cds = [c.m["C|" + call], c.m["C|" + CN_CSV + "|" + call], c.m["C|" + ID_CACHE + "|" + call]];
+			for (let ce in cds) {
+				if (ce != null && length(ce.id ?? "")) { r.id = ce.id; id = trim(ce.id); hit++; break; }
+			}
+		}
 		if (!length(id)) continue;
-		let e = c.m["I|" + CN_CSV + "|" + id];
-		if (e == null) e = c.m["I|" + ID_CACHE + "|" + id];
-		if (e == null) e = c.m["R|" + id];
-		if (e == null) continue;
-		let ch = false;
-		if (!length(r.callsign ?? "") && length(e.call ?? "")) { r.callsign = e.call; ch = true; }
-		if (!length(r.addr ?? "") && length(e.addr ?? "")) { r.addr = e.addr; ch = true; }
-		if (ch) hit++;
+		/* 呼号/地址分别在三个条目里取第一个非空值：
+		   中文库对境外 ID 常留空条目，直接取第一个非空条目会挡住世界库的结果 */
+		let eds = [c.m["R|" + id], c.m["I|" + CN_CSV + "|" + id], c.m["I|" + ID_CACHE + "|" + id]];
+		if (!length(r.callsign ?? "")) {
+			for (let e in eds) {
+				if (e != null && length(e.call ?? "")) { r.callsign = e.call; hit++; break; }
+			}
+		}
+		if (!length(r.addr ?? "")) {
+			for (let e in eds) {
+				if (e != null && length(e.addr ?? "")) { r.addr = e.addr; hit++; break; }
+			}
+		}
 	}
 	return hit;
+}
+/* 展示缓存命中时登记缺失补查：缓存复用期间（live=1 最长 5 分钟）不会触发全量重算，
+   而 lhBuildBody / cmdLive 的未命中登记只在重算那一轮发生过。若新通联的呼号/地址
+   在入库时还没查到，命中路径又什么都不登记，后台就永远不会去补，界面要空等 5 分钟。
+   这里只做 50 行内存扫描：缺呼号/地址且缓存条目仍允许重试（lookNeed，同一 ID/呼号
+   最多查 2 次）的，合并成一份清单交给后台 cnjob。 */
+function lhKickMissing(rows) {
+	if (rows == null || !length(rows)) return;
+	let c = lookupLoad(), now0 = time();
+	let ids = [], calls = [], seenI = {}, seenC = {};
+	for (let r in rows) {
+		if (r == null || type(r) != "object") continue;
+		let id = trim(r.id ?? ""), call = trim(r.callsign ?? ""), addr = trim(r.addr ?? "");
+		if (length(id)) {
+			if (length(call) && length(addr)) continue;
+			let cn = isCnId(id);
+			let eR = c.m["R|" + id];
+			/* 只查该 ID 真正会命中的库：中国 ID 走中文库，其余走世界库。
+			   若三个库一起 OR，历史上遗留在中文库里的空条目（境外 ID）会让这个 ID
+			   每一帧都被判定为「待补查」，后台就被反复拉起扫 1MB CSV（实测能把单核占满）。 */
+			let eL = cn ? c.m["I|" + CN_CSV + "|" + id] : c.m["I|" + ID_CACHE + "|" + id];
+			let need = length(call) ? lookNeed(eL, now0) : (lookNeed(eR, now0) || lookNeed(eL, now0));
+			if (need && !seenI[id]) { seenI[id] = 1; push(ids, id); }
+		} else if (length(call)) {
+			let e = c.m["C|" + call];
+			if (e == null) e = c.m["C|" + CN_CSV + "|" + call];
+			if (e == null) e = c.m["C|" + ID_CACHE + "|" + call];
+			if (lookNeed(e, now0) && !seenC[call]) { seenC[call] = 1; push(calls, call); }
+		}
+	}
+	if (length(ids) || length(calls)) cnJobKick(ids, calls);
+}
+/* 全量重算的结果与已有展示缓存合并：重算读的是同一份流水，正常应已包含旧缓存里的行；
+   但重算开始后 /api/live 可能又并入了新的结束记录，重算结果会缺这一条，
+   直接整份覆盖就会把刚上屏的通话抹掉（漏显）。这里按去重键取较新一条再按时间倒序。 */
+function lhBodyMerge(newer, older) {
+	if (older == null || !length(older)) return newer;
+	let byK = {}, ord = [];
+	let add = (r) => {
+		if (r == null || type(r) != "object") return;
+		let k = length(r.id ?? "") ? ("I:" + r.id) : ("C:" + (r.callsign ?? ""));
+		let e = byK[k];
+		if (e == null) { byK[k] = r; push(ord, k); return; }
+		let keep = ((+r.ts || 0) > (+e.ts || 0)) ? r : e, oth = (keep == r) ? e : r;
+		if (!length(keep.callsign ?? "")) keep.callsign = oth.callsign ?? "";
+		if (!length(keep.addr ?? "")) keep.addr = oth.addr ?? "";
+		if (keep.gps == null && oth.gps != null) keep.gps = oth.gps;
+		byK[k] = keep;
+	};
+	for (let r in newer) add(r);
+	for (let r in older) add(r);
+	let res = [];
+	for (let k in ord) push(res, byK[k]);
+	sort(res, (p, q) => (+q.ts || 0) - (+p.ts || 0));
+	let lim = [];
+	for (let i = 0; i < length(res) && i < 50; i++) push(lim, res[i]);
+	return lim;
 }
 
 function cmdLastheard() {
@@ -2968,16 +3342,34 @@ function cmdLastheard() {
 			   storeSig 一致说明持久化状态没动过，列表必然不变，可直接复用——
 			   即使日志仍在增长、即使请求带 fresh=1（fresh 只在有新记录时才需要重算）。 */
 			let dbOk = (v.dbSig != null) ? (v.dbSig == dbSig) : (v.sig == sig || cachedAge <= 30);
-			let liveFresh = (+v.live || 0) == 1;
+			/* live=1：这份列表已由实时轮询增量并入过，内容只取决于持久化状态本身，
+			   不再因 storeSig（增量文件签名）变化而失效——否则每通一次话，
+			   增量文件一变就让下一次 15 秒刷新白跑一次全量重算，单核直接被占满，
+			   重算期间 cmdLive 又拿不到 lastheard 锁，新通联反而进不来（漏显）。
+			   保留 5 分钟上限：页面长时间没开、实时轮询没跑时，日志里的新记录
+			   只存在于日志中，靠这里的低频重算补进列表。 */
+			let liveFresh = ((+v.live || 0) == 1) && cachedAge <= 300;
 			/* 状态没变就不重算，但最多复用 5 分钟：GPS 图标有 30 分钟有效期、
 			   设置里的本机坐标也可能被改，低频重算一次即可 */
 			let storeOk = cachedAge <= 300 && length(v.storeSig ?? "") && v.storeSig == storeSig;
 			if (!sync && dbOk && (liveFresh || storeOk || v.sig == sig || (!fresh && cachedAge <= 30))) {
 				/* 后台补查可能已经填上了呼号/地址，就地回填后再返回并写回缓存 */
-				if (lhPatchCalls(cachedBody) > 0) {
+				let patched = lhPatchCalls(cachedBody);
+				if (patched > 0) {
+					/* 回填后去重键可能从 C:呼号 变成 I:ID，与已有的同一 ID 行合并，防重复行 */
+					cachedBody = lhBodyMerge(cachedBody, cachedBody);
+					/* 写回前重读缓存：期间 /api/live 可能刚并入新的结束记录，直接覆盖会漏显 */
+					let cc3 = FS.readfile(LH_CACHE), mv = null;
+					if (cc3 != null && substr(trim(cc3), 0, 1) == "{") { try { mv = json(cc3); } catch (e) { mv = null; } }
+					if (type(mv) == "object" && type(mv.body) == "array" && length(mv.body)) {
+						cachedBody = lhBodyMerge(cachedBody, mv.body);
+					}
 					v.body = cachedBody;
+					v.t = time();
 					try { writeCache(LH_CACHE, v); } catch (e) {}
 				}
+				/* 还有缺呼号/地址的行：登记后台补查（最多 2 次），否则要空等缓存过期 */
+				lhKickMissing(cachedBody);
 				out(cachedBody); return;
 			}
 		}
@@ -3007,7 +3399,10 @@ function cmdLastheard() {
 		if (!knownC[q.callsign]) push(nidCalls, q.callsign);
 	}
 	if (length(nidCalls)) {
-		let extra = idFor(nidCalls);
+		/* 只读反查缓存：未命中的呼号交给后台 cnjob 补（它会写回 C| 缓存），
+		   展示时 lhPatchCalls 会就地回填。这里若走 idFor() 整扫 3MB DMRIds.dat，
+		   单核上一次要好几秒，重算就又会卡住整页。 */
+		let extra = idForCached(nidCalls);
 		for (let c in extra) c2id[c] = extra[c];
 	}
 	let mres = lhMergeRecs(st, recs, c2id);
@@ -3018,8 +3413,24 @@ function cmdLastheard() {
 		if (lhDeltaDue()) lhSave(st);
 		else lhDeltaWrite(mres.dirty, mres.sigs, st);
 	}
-	let r = lhBuildBody(st, file, c2id);
+	/* 入库完成后按时间窗口裁剪解析缓存（顺序不能颠倒，否则未入库的记录会被裁掉） */
+	if (length(recs) > QSO_KEEP_MIN) {
+		let tr = qsoTrimIngested(recs);
+		if (length(tr) != length(recs)) { recs = tr; qsoStoreRecs(tr); }
+	}
+	/* 写回前重新读一次展示缓存：全量重算期间 /api/live 可能刚并入了新的结束记录，
+	   用开始时的快照合并会把这些刚上屏的记录又抹掉（漏显）。 */
+	let curBody = cachedBody;
+	let cc2 = FS.readfile(LH_CACHE);
+	if (cc2 != null && substr(trim(cc2), 0, 1) == "{") {
+		let v2 = null;
+		try { v2 = json(cc2); } catch (e) { v2 = null; }
+		if (type(v2) == "object" && type(v2.body) == "array" && length(v2.body)) curBody = v2.body;
+	}
+	let r = lhBodyMerge(lhBuildBody(st, file, c2id), curBody);
 	writeCache(LH_CACHE, { sig: sig, dbSig: dbSig, storeSig: lhStoreSig(), live: 0, t: time(), body: r });
+	/* 展示路径不扫库：这一轮没查到的呼号/地址交给后台补查，下一轮缓存命中时回填 */
+	lhKickMissing(r);
 	inFlightDone("lastheard");
 	out(r);
 }
@@ -3248,8 +3659,10 @@ function cmdLive() {
 	let act = {}, startTs = {};
 	/* 通话一结束就把新记录并入持久化状态，并使用本轮已解析的呼号/地址直接补全展示缓存。
 	   前端随后发来的 /api/lastheard?fresh=1 会立即命中，不再等一次全量重算。
-	   日志解析游标没动（空闲时）就直接跳过，避免每秒都读 130KB 历史状态；
-	   全量重算正在跑时也跳过，避免两边同时写缓存。 */
+	   日志解析游标没动（空闲时）就直接跳过，避免每秒都读 130KB 历史状态。
+	   注意：不能再按 lastheard 锁退让——全量重算要跑好几秒，退让会让这几秒内
+	   结束的通话全部漏掉（新通联不入库、界面一直不更新）。这里只做写入串行化，
+	   读改写各自是原子的，两份缓存写的是同一份流水，并发也不会互相覆盖丢记录。 */
 	let qsig = q.sig ?? "", qoff = +q.off || 0;
 	/* 上次帧只用于增量入库闸门比对，不参与时隙渲染 */
 	let livePrev = staleGet(LIVE_CACHE, 3600);
@@ -3257,32 +3670,43 @@ function cmdLive() {
 	   不会新增。用「最新一条结束记录」的特征做闸门：没变化就不读 130KB 历史状态
 	   （单核上一次 lhLoad 约 0.4 秒，每秒白跑一次会让整页反应发木）。 */
 	let lastRecSig = length(q.recs) ? lhRecSig(q.recs[length(q.recs) - 1]) : "";
-	/* 连接被 lastheard 全量重算占住时不要推进水位，下一次轮询还要再试一遍 */
 	let lhLastRec = (livePrev != null && livePrev.lhLastRec != null) ? livePrev.lhLastRec : "";
 	let lhIng = null;
 	if (!(livePrev != null && livePrev.lhSig == qsig && livePrev.lhOff == qoff) &&
-	    !(livePrev != null && (livePrev.lhLastRec ?? "~nr~") == lastRecSig) &&
-	    !lockHeld("lastheard", 30)) {
-		lhLastRec = lastRecSig;
-		let st = lhLoad();
-		let seenSig = lhSeenSet(st), need = [];
-		for (let r in q.recs) if (!seenSig[lhRecSig(r)]) push(need, r);
-		if (length(need)) {
-			let nc = [], ns = {};
-			for (let r in need) {
-				if (r.isId || ns[r.callsign]) continue;
-				ns[r.callsign] = 1; push(nc, r.callsign);
+	    !(livePrev != null && (livePrev.lhLastRec ?? "~nr~") == lastRecSig)) {
+		/* 入库写盘单独串行化：与 lastheard 全量重算互不阻塞，但两个 cmdLive 并发时
+		   「读流水 → 合并 → 写增量」仍要排队，否则后写的那份会把前一份的新记录覆盖掉。
+		   抢不到锁就整轮跳过、且不推进水位——下一帧还会再试，绝不能把水位推过去，
+		   否则这几条记录既没入库也不会再被处理，正是「有些记录漏显」的来源。 */
+		if (!inFlight("lhing", 10)) {
+			lhLastRec = lastRecSig;
+			let st = lhLoad();
+			let seenSig = lhSeenSet(st), need = [];
+			for (let r in q.recs) if (!seenSig[lhRecSig(r)]) push(need, r);
+			if (length(need)) {
+				let nc = [], ns = {};
+				for (let r in need) {
+					if (r.isId || ns[r.callsign]) continue;
+					ns[r.callsign] = 1; push(nc, r.callsign);
+				}
+				let c2id = length(nc) ? idForCached(nc) : {};
+				let mres = lhMergeRecs(st, need, c2id);
+				if (mres.added || mres.seenChanged) {
+					lhRecTrim(st);
+					/* 整份刷回要写 93KB 到 overlay，单核上约 0.8 秒。只有增量攒多、
+					   或距上次落盘超过 10 分钟时才整份写；平时只写几 KB 增量。 */
+					if (lhDeltaDue()) lhSave(st);
+					else lhDeltaWrite(mres.dirty, mres.sigs, st);
+				}
+				lhIng = { st: st, need: need, c2id: c2id, mres: mres };
 			}
-			let c2id = length(nc) ? idFor(nc) : {};
-			let mres = lhMergeRecs(st, need, c2id);
-			if (mres.added || mres.seenChanged) {
-				lhRecTrim(st);
-				/* 整份刷回要写 93KB 到 overlay，单核上约 0.8 秒。只有增量攒多、
-				   或距上次落盘超过 10 分钟时才整份写；平时只写几 KB 增量。 */
-				if (lhDeltaDue()) lhSave(st);
-				else lhDeltaWrite(mres.dirty, mres.sigs, st);
+			/* 入库已完成（或本轮无需入库），才能按时间窗口裁剪解析缓存：
+			   裁剪会把这些记录从 recs 里移除，之后不会再参与入库判断。 */
+			if (length(q.recs) > QSO_KEEP_MIN) {
+				let tr = qsoTrimIngested(q.recs);
+				if (length(tr) != length(q.recs)) { q.recs = tr; qsoStoreRecs(tr); }
 			}
-			lhIng = { st: st, need: need, c2id: c2id, mres: mres };
+			inFlightDone("lhing");
 		}
 	}
 
@@ -3338,7 +3762,7 @@ function cmdLive() {
 			else if (!seen[r.callsign]) { seen[r.callsign] = 1; push(calls, r.callsign); }
 		}
 	}
-	let ids = idFor(calls);
+	ids = idForCached(calls);
 	let idsCn = [], otherIds = [], seenId2 = {};
 	for (let x in idlist) {
 		if (!length(x) || seenId2[x]) continue;
@@ -3355,10 +3779,11 @@ function cmdLive() {
 		if (isCnId(x)) push(idsCn, x);
 		else push(otherIds, x);
 	}
+	/* ID→呼号：ID 记录只能靠这里拿呼号。走按 ID 升序库的二分（单个约 10ms），
+	   且查满 LOOKUP_MAX_TRY 次仍无结果的 ID 会永久放弃，不会反复扫库；
+	   查到的结果同时写进 R| 缓存，最近通联列表靠 lhPatchCalls 直接复用。
+	   绝不能用 idFor() 那套「呼号→ID」路径，那条要整扫 3MB DMRIds.dat。 */
 	let id2call = resolveCalls(otherIds);
-	let allids = [];
-	for (let x in idlist) push(allids, x);
-	for (let c in ids) push(allids, ids[c]);
 	/* 中文库统一用 ids-cn.csv（已合并 BH4GYL/ESI/radiowo）。
 	   实时帧只读缓存：没查到的 ID/呼号先按 ID 显示，登记给后台补查，
 	   避免这一帧 fork awk 扫 1MB CSV（单核约 1 秒）把实时接口拖住。 */
@@ -3379,6 +3804,9 @@ function cmdLive() {
 		}
 	}
 	if (length(missAll) || length(cnr.missCalls)) cnJobKick(missAll, cnr.missCalls);
+	/* 中文库的「ID→呼号」也要并进来：ID 形式记录只认 id2call，
+	   漏并这一路会让中国 ID 的通联一直显示空呼号（只显示 ID）。 */
+	for (let k in cn.call) id2call[k] = cn.call[k];
 	for (let k in wl.call) id2call[k] = wl.call[k];
 	let addrMap = {};
 	for (let k in cn.addrId) addrMap[k] = cn.addrId[k];
@@ -3463,6 +3891,10 @@ function cmdLive() {
 			}
 			if (cacheBody == null || !length(cacheBody)) cacheBody = null;
 			if (cacheBody != null) {
+				/* 先用反查缓存补一遍旧行（内存查找）：补查把「呼号→ID」写回来后，
+				   旧行的去重键从 C:呼号 变成 I:ID，才能和新行正确合并，
+				   否则同一笔通联会同时以「呼号行」和「ID 行」出现两次（错显）。 */
+				lhPatchCalls(cacheBody);
 				let uniq = {}, mergedBody = [];
 				/* 新记录按日志倒序放前面；同一 ID 只保留最新一条（与列表口径一致） */
 				for (let i = length(rows) - 1; i >= 0; i--) {
@@ -3477,6 +3909,7 @@ function cmdLive() {
 					if (length(mergedBody) >= 50) break;
 				}
 				writeCache(LH_CACHE, { sig: lhSig(file), dbSig: lhDbSig(), storeSig: lhStoreSig(), live: 1, t: time(), body: mergedBody });
+				lhKickMissing(mergedBody);
 			}
 		}
 	}

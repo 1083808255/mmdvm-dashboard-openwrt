@@ -1,4 +1,6 @@
 config air780e 'main'
 	option enabled '1'
 	option device '/dev/ttyS0'
+	# Air780EX 出厂/掉电恢复后默认 115200，脚本也会自动探测，这里写首选值
+	option baud '115200'
 	option interval '30'

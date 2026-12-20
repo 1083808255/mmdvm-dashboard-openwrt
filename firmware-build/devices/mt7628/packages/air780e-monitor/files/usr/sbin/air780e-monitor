@@ -1,5 +1,5 @@
 #!/bin/sh
-# Air780EX 4G 模块监视：UART0 (/dev/ttyS0) AT 口，115200
+# Air780EX 4G 模块监视：UART0 (/dev/ttyS0) AT 口
 # 结果写入 /tmp/air780e.json，供仪表盘 /api/system 读取
 PATH=/usr/sbin:/usr/bin:/sbin:/bin
 
@@ -7,6 +7,8 @@ DEV=$(uci -q get air780e.main.device)
 [ -n "$DEV" ] || DEV=/dev/ttyS0
 INTERVAL=$(uci -q get air780e.main.interval)
 [ -n "$INTERVAL" ] || INTERVAL=30
+BAUD=$(uci -q get air780e.main.baud)
+[ -n "$BAUD" ] || BAUD=115200
 OUT=/tmp/air780e.json
 
 [ -c "$DEV" ] || {
@@ -17,12 +19,28 @@ OUT=/tmp/air780e.json
 # 兜底：即使内核 cmdline 里还有 console，也不让它往 UART0 打日志
 echo "0 4 1 7" > /proc/sys/kernel/printk 2>/dev/null
 
-stty -F "$DEV" 115200 raw -echo -echoe -echok -crtscts 2>/dev/null || {
-	logger -t air780e "stty failed on $DEV"
-	exit 1
-}
+# 模块波特率会变：合宙出厂/掉电恢复后默认 115200，即使之前改成 9600 也可能被改回去。
+# 所以每轮先按配置值握手，不通再依次试备选值，探到能应答的就用。
+BAUD_LIST="$BAUD 115200 9600 57600 38400"
 
-exec 3<>"$DEV" || exit 1
+# 按指定波特率打开串口并发一条 AT，收到 OK 返回 0（此时 fd 3 保持打开）
+open_at() {
+	local b="$1" line n=0
+	stty -F "$DEV" "$b" raw -echo -echoe -echok -crtscts 2>/dev/null || return 1
+	exec 3<>"$DEV" 2>/dev/null || return 1
+	printf 'AT\r\n' >&3
+	while [ "$n" -lt 6 ]; do
+		if IFS= read -r -t 1 -u 3 line; then
+			line=$(printf '%s' "$line" | tr -d '\r')
+			case "$line" in
+				OK) return 0 ;;
+			esac
+		fi
+		n=$((n + 1))
+	done
+	exec 3<&-
+	return 1
+}
 
 # 发送一条 AT 命令，最长等 8 秒；识别 CSQ / 注册 / 运营商应答
 # 返回 0=OK，1=ERROR，2=超时
@@ -55,6 +73,23 @@ write_state() {
 }
 
 while :; do
+	# 握手：探出当前可用的波特率
+	connected=1
+	for b in $BAUD_LIST; do
+		if open_at "$b"; then
+			connected=0
+			[ "$b" != "$BAUD" ] && logger -t air780e "baud $BAUD 无应答，改用 $b"
+			break
+		fi
+	done
+
+	if [ "$connected" -ne 0 ]; then
+		logger -t air780e "no AT response on $DEV"
+		write_state "{\"ok\":false,\"csq\":99,\"reg\":\"\",\"stat\":\"无响应\",\"operator\":\"\",\"ts\":$(date +%s)}"
+		sleep "$INTERVAL"
+		continue
+	fi
+
 	CSQ_LINE=""
 	REG_LINE=""
 	COPS_LINE=""
@@ -63,15 +98,21 @@ while :; do
 	at_cmd 'AT+CSQ' >/dev/null 2>&1
 	at_cmd 'AT+CREG?' >/dev/null 2>&1
 	at_cmd 'AT+CEREG?' >/dev/null 2>&1
+	# 先设成格式0（长字母名），否则 AT+COPS? 只回 "46001" 这类数字码，面板无法显示
+	at_cmd 'AT+COPS=3,0' >/dev/null 2>&1
 	at_cmd 'AT+COPS?' >/dev/null 2>&1
+
+	exec 3<&-
 
 	# 信号强度：CSQ 0~31，RSSI = -113 + 2*CSQ
 	csq=99
 	if [ -n "$CSQ_LINE" ]; then
 		csq=${CSQ_LINE#+CSQ:}
 		csq=${csq%%,*}
+		# "+CSQ: 26,0" 去掉前缀后仍带前导空格，只留数字，否则会被判成非数字
+		csq=$(printf '%s' "$csq" | tr -cd '0-9')
 		case "$csq" in
-			''|*[!0-9]*) csq=99 ;;
+			'') csq=99 ;;
 		esac
 	fi
 	rssi=""
@@ -91,10 +132,16 @@ while :; do
 		*) stat='未注册' ;;
 	esac
 
-	# 运营商
+	# 运营商：COPS 已设为长字母名格式，模块回 "CHN-UNICOM" 这类英文名，转成中文便于阅读
 	op=""
 	[ -n "$COPS_LINE" ] && op=$(printf '%s' "$COPS_LINE" | sed -n 's/.*"\([^"]*\)".*/\1/p')
 	op=$(printf '%s' "$op" | tr -d '"\\')
+	case "$op" in
+		CHN-UNICOM|UNICOM|CHINA\ UNICOM) op='中国联通' ;;
+		CHN-MOBILE|CMCC|CHINA\ MOBILE)   op='中国移动' ;;
+		CHN-TELECOM|CTCC|CHINA\ TELECOM) op='中国电信' ;;
+		CHN-BROADNET|CBN)                op='中国广电' ;;
+	esac
 
 	ts=$(date +%s)
 	ok=false

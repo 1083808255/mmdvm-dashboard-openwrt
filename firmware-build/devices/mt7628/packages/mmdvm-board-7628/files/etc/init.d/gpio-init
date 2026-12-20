@@ -1,25 +1,33 @@
 #!/bin/sh /etc/rc.common
 # 模块 17~20 脚对应 SoC io0~io3（DTS 已从 i2s 组释放为普通 GPIO）
-#   io0 / io3 ：保持输入，预留
-#   io1（全局 481）= STM32 BOOT0：默认输出低，正常从 Flash 启动
-#   io2（全局 482）= STM32 NRST ：默认输出高，不复位
-# 注意：全局号与 SoC 编号不同（bank0 base=480）：io0=480、io1=481、io2=482、io3=483
+# 全局号与 SoC 编号不同（bank0 base=480）：io0=480、io1=481、io2=482、io3=483
+#   io0 / 全局 480 = I2S_SDI = STM32 BOOT0：输出低，正常从 Flash 启动
+#   io1 / 全局 481 = I2S_SDO = STM32 NRST ：输出高，不复位
+#   io2 / 全局 482 = I2S_WS  = air780 使能：低有效，enabled=0 时输出高断电
+#   io3 / 全局 483 = I2S_BCK = 屏幕开关：输出低
 START=19
 
-start() {
-	for n in 480 483; do
-		[ -d "/sys/class/gpio/gpio$n" ] || echo "$n" > /sys/class/gpio/export 2>/dev/null
-		echo in > "/sys/class/gpio/gpio$n/direction" 2>/dev/null
-	done
-	for n in 481 482; do
+setup() {
+	for n in 480 481 482 483; do
 		[ -d "/sys/class/gpio/gpio$n" ] || echo "$n" > /sys/class/gpio/export 2>/dev/null
 		echo out > "/sys/class/gpio/gpio$n/direction" 2>/dev/null
 	done
-	echo 0 > /sys/class/gpio/gpio481/value 2>/dev/null
-	echo 1 > /sys/class/gpio/gpio482/value 2>/dev/null
+}
+
+start() {
+	setup
+	echo 0 > /sys/class/gpio/gpio480/value
+	echo 1 > /sys/class/gpio/gpio481/value
+	local enabled
+	enabled=$(uci -q get air780e.main.enabled 2>/dev/null)
+	[ "$enabled" = "0" ] && echo 1 > /sys/class/gpio/gpio482/value \
+	                      || echo 0 > /sys/class/gpio/gpio482/value
+	echo 0 > /sys/class/gpio/gpio483/value
 }
 
 stop() {
+	echo 1 > /sys/class/gpio/gpio482/value 2>/dev/null
+	echo 1 > /sys/class/gpio/gpio483/value 2>/dev/null
 	for n in 480 481 482 483; do
 		[ -d "/sys/class/gpio/gpio$n" ] && echo "$n" > /sys/class/gpio/unexport 2>/dev/null
 	done

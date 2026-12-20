@@ -222,6 +222,8 @@ CONFIG_TARGET_ramips_mt76x8_DEVICE_hilink_hlk-7628n=y
 EOF
 
 for opt in \
+	CONFIG_BUSYBOX_CUSTOM=y \
+	CONFIG_BUSYBOX_CONFIG_STTY=y \
 	CONFIG_PACKAGE_kmod-usb-core=y \
 	CONFIG_PACKAGE_kmod-usb2=y \
 	CONFIG_PACKAGE_kmod-usb-ohci=y \

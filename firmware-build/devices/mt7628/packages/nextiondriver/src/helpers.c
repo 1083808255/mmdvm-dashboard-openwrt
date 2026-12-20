@@ -896,6 +896,58 @@ int getHWinfo(char* info) {
     return 0;
 }
 
+/* CPU 占用率（整机口径）：读 /proc/stat 首行，两次采样做差后再做指数平滑
+   （等效最近约 30 秒平均，避免单核机器瞬时尖刺跳到 100%）。
+   返回 0..100，读失败返回 -1。 */
+int getCpuUsagePct(void) {
+    static long long lastTotal = 0, lastIdle = 0;
+    static int smooth = -1;
+    FILE *fp = fopen("/proc/stat", "r");
+    char line[256];
+    if (fp == NULL) return -1;
+    if (fgets(line, sizeof(line), fp) == NULL) { fclose(fp); return -1; }
+    fclose(fp);
+
+    long long v[10];
+    int n = 0;
+    char *p = line;
+    while (*p && *p != ' ') p++;
+    while (*p && n < 10) {
+        while (*p == ' ') p++;
+        if (*p < '0' || *p > '9') break;
+        v[n++] = strtoll(p, &p, 10);
+    }
+    long long total = 0, idle = 0;
+    int i;
+    for (i = 0; i < n; i++) {
+        total += v[i];
+        if (i == 3 || i == 4) idle += v[i];
+    }
+    if (total <= 0) return -1;
+
+    int pct;
+    if (lastTotal > 0 && total > lastTotal) {
+        long long dt = total - lastTotal;
+        long long di = idle - lastIdle;
+        if (di < 0) di = 0;
+        int inst = (int)((dt - di) * 100.0 / dt + 0.5);
+        if (inst < 0) inst = 0;
+        if (inst > 100) inst = 100;
+        pct = (smooth >= 0) ? (int)(inst * 0.3 + smooth * 0.7 + 0.5) : inst;
+    } else if (smooth >= 0) {
+        pct = smooth;
+    } else {
+        pct = (int)((total - idle) * 100.0 / total + 0.5);
+    }
+    if (pct < 0) pct = 0;
+    if (pct > 100) pct = 100;
+    lastTotal = total;
+    lastIdle = idle;
+    smooth = pct;
+    return pct;
+}
+
+
 int getMeminfo(char* info) {
     size_t n = 0;
     char *line = NULL;
